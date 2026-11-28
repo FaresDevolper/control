@@ -74,7 +74,7 @@ def can_icons(guild: discord.Guild) -> bool:
 def check_role(guild: discord.Guild, role: discord.Role):
     """يرجع نص الخطأ، أو None إذا الرول سليم."""
     if role.is_default() or role.managed:
-        return "هذا الرول ما ينفع يتعدل (رول أساسي أو تابع لبوت)."
+        return "هذا الرول ما ينفع يتعدل (رول أساسي أو تابع لبوت) ."
     if role >= guild.me.top_role:
         return "رول البوت لازم يكون **فوق** هذا الرول."
     if role.permissions.value & DANGEROUS.value:
@@ -87,17 +87,25 @@ def check_role(guild: discord.Guild, role: discord.Role):
     return None
 
 
-async def get_user_role(member: discord.Member):
-    doc = await links.find_one({"_id": f"{member.guild.id}:{member.id}"})
-    if not doc:
-        return None, "ما عندك رول خاص مربوط. اشتر رول بـ **50 نقطة** وكلم الإدارة."
-    role = member.guild.get_role(doc["role_id"])
-    if not role or role not in member.roles:
-        return None, "رولك الخاص مو موجود عندك حالياً. كلم الإدارة."
-    err = check_role(member.guild, role)
-    if err:
-        return None, err
-    return role, None
+async def get_user_roles(member: discord.Member):
+    """يرجع (قائمة الرولات المربوطة الصالحة، رسالة خطأ)."""
+    seen, roles = set(), []
+    total = 0
+    async for d in links.find({"guild_id": member.guild.id, "user_id": member.id}):
+        total += 1
+        rid = d["role_id"]
+        if rid in seen:
+            continue
+        seen.add(rid)
+        role = member.guild.get_role(rid)
+        if role and role in member.roles and not check_role(member.guild, role):
+            roles.append(role)
+    if not roles:
+        if total == 0:
+            return [], "ما عندك رول خاص مربوط . اشتر رول بـ **50 نقطة** وكلم الإدارة عبر التكت."
+        return [], "رولاتك الخاصة مو موجودة عندك حالياً أو غير مسموح بتعديلها . كلم الإدارة عبر التكت."
+    roles.sort(key=lambda r: -r.position)
+    return roles, None
 
 
 def validate_name(name: str):
@@ -161,13 +169,16 @@ async def send_log(guild, member, role, what, before, after):
         pass
 
 
-def panel_embed(role: discord.Role) -> discord.Embed:
+def panel_embed(role: discord.Role, total: int = 1) -> discord.Embed:
+    desc = " عدّل رولك بنفسك من القائمة تحت ، والمعاينة تتحدث مباشرة على الرسالة يكنق."
+    if total > 1:
+        desc += f"\nعندك **{total}** رولات خاصة ، اختر الرول من القائمة الأولى."
     e = discord.Embed(
         title="لوحة تحكم رولك الخاص",
-        description="عدّل رولك بنفسك من الأزرار تحت، والمعاينة تتحدث مباشرة.",
+        description=desc,
         color=role.color if role.color.value else BRAND_COLOR,
     )
-    e.add_field(name="الاسم", value=f"{role.mention}\n`{role.name}`", inline=True)
+    e.add_field(name="الاسم", value=role.mention, inline=True)
     e.add_field(name="اللون", value=f"`#{role.color.value:06X}`" if role.color.value else "`افتراضي`", inline=True)
     e.add_field(name="الأيقونة", value=role_icon_text(role), inline=True)
     if role.icon:
@@ -199,7 +210,8 @@ class NameModal(discord.ui.Modal, title="تغيير اسم الرول"):
         new_role, err = await safe_edit(self.role, interaction.user, name=name)
         if err:
             return await interaction.response.send_message(err, ephemeral=True)
-        await interaction.response.edit_message(embed=panel_embed(new_role), view=self.panel)
+        embed, view = await self.panel.render(interaction.user, new_role)
+        await interaction.response.edit_message(embed=embed, view=view)
         await send_log(interaction.guild, interaction.user, new_role, "الاسم", before, name)
 
 
@@ -225,7 +237,8 @@ async def apply_color(interaction, panel, role, value: int):
     new_role, err = await safe_edit(role, interaction.user, colour=discord.Colour(value))
     if err:
         return await interaction.response.send_message(err, ephemeral=True)
-    await interaction.response.edit_message(embed=panel_embed(new_role), view=panel)
+    embed, view = await panel.render(interaction.user, new_role)
+    await interaction.response.edit_message(embed=embed, view=view)
     await send_log(interaction.guild, interaction.user, new_role, "اللون", before, f"#{value:06X}")
 
 
@@ -250,34 +263,62 @@ class ColorView(discord.ui.View):
     async def on_select(self, interaction: discord.Interaction):
         value = interaction.data["values"][0]
         if value == "back":
-            return await interaction.response.edit_message(embed=panel_embed(self.role), view=self.panel)
+            embed, view = await self.panel.render(interaction.user)
+            return await interaction.response.edit_message(embed=embed, view=view)
         if value == "hex":
             return await interaction.response.send_modal(HexModal(self.panel, self.role))
         await apply_color(interaction, self.panel, self.role, int(value, 16))
 
 
 class PanelView(discord.ui.View):
-    def __init__(self, guild: discord.Guild, owner_id: int):
+    def __init__(self, guild: discord.Guild, owner_id: int, roles: list):
         super().__init__(timeout=300)
+        self.guild = guild
         self.owner_id = owner_id
         self.message: discord.Message | None = None  # للرسائل العامة فقط (تنحذف بعد الانتهاء)
+        self.selected_id = roles[0].id
+        self.rebuild(roles)
+
+    def rebuild(self, roles: list):
+        self.clear_items()
+        if len(roles) > 1:
+            opts = [
+                discord.SelectOption(label=r.name[:100], value=str(r.id), default=(r.id == self.selected_id))
+                for r in roles[:25]
+            ]
+            pick = discord.ui.Select(placeholder="اختر الرول الذي تريد تعديله.", options=opts, row=0)
+            pick.callback = self.on_pick
+            self.add_item(pick)
+
         options = [
             discord.SelectOption(label="تغيير الاسم", value="name", description="عدّل اسم رولك"),
             discord.SelectOption(label="تغيير اللون", value="color", description="ألوان جاهزة أو كود HEX"),
         ]
-        if can_icons(guild):
+        if can_icons(self.guild):
             options.append(discord.SelectOption(label="تغيير الأيقونة", value="icon",
                                                 description="صورة أو إيموجي بجانب اسم الرول"))
         options.append(discord.SelectOption(label="إعادة ضبط", value="reset",
                                             description="يرجع اللون الافتراضي ويشيل الأيقونة"))
         options.append(discord.SelectOption(label="إغلاق", value="close", description="إغلاق اللوحة"))
-        sel = discord.ui.Select(placeholder="اختر ما تريد تعديله.", options=options)
-        sel.callback = self.on_main
-        self.add_item(sel)
+        main = discord.ui.Select(placeholder="اختر ما تريد تعديله.", options=options, row=1)
+        main.callback = self.on_main
+        self.add_item(main)
+
+    async def render(self, member: discord.Member, updated: discord.Role | None = None):
+        """يحدّث القائمة ويرجع (الإيمبد، الواجهة)."""
+        roles, err = await get_user_roles(member)
+        if updated:
+            roles = [updated if r.id == updated.id else r for r in roles]
+        if not roles:
+            return discord.Embed(description=err, color=BRAND_COLOR), None
+        role = next((r for r in roles if r.id == self.selected_id), roles[0])
+        self.selected_id = role.id
+        self.rebuild(roles)
+        return panel_embed(role, len(roles)), self
 
     async def interaction_check(self, interaction: discord.Interaction):
         if interaction.user.id != self.owner_id:
-            await interaction.response.send_message("هذي اللوحة مو لك، اكتب `تعديل` عشان تفتح لوحتك.", ephemeral=True)
+            await interaction.response.send_message("هذي اللوحة مو لك ياحشري ، اكتب `تعديل` عشان تفتح لوحتك.", ephemeral=True)
             return False
         return True
 
@@ -287,6 +328,11 @@ class PanelView(discord.ui.View):
                 await self.message.delete()
             except discord.HTTPException:
                 pass
+
+    async def on_pick(self, interaction: discord.Interaction):
+        self.selected_id = int(interaction.data["values"][0])
+        embed, view = await self.render(interaction.user)
+        await interaction.response.edit_message(embed=embed, view=view)
 
     async def on_main(self, interaction: discord.Interaction):
         choice = interaction.data["values"][0]
@@ -302,15 +348,17 @@ class PanelView(discord.ui.View):
                 await interaction.response.edit_message(content="تم إغلاق اللوحة.", embed=None, view=None)
             return self.stop()
 
-        role, err = await get_user_role(interaction.user)
+        roles, err = await get_user_roles(interaction.user)
         if err:
             return await interaction.response.send_message(err, ephemeral=True)
+        role = next((r for r in roles if r.id == self.selected_id), roles[0])
+        self.selected_id = role.id
 
         if choice == "name":
             return await interaction.response.send_modal(NameModal(self, role))
 
         if choice == "color":
-            return await interaction.response.edit_message(embed=panel_embed(role), view=ColorView(self, role))
+            return await interaction.response.edit_message(embed=panel_embed(role, len(roles)), view=ColorView(self, role))
 
         if choice == "reset":
             if on_cooldown(interaction.user.id):
@@ -322,14 +370,15 @@ class PanelView(discord.ui.View):
             new_role, err = await safe_edit(role, interaction.user, **kwargs)
             if err:
                 return await interaction.response.send_message(err, ephemeral=True)
-            await interaction.response.edit_message(embed=panel_embed(new_role), view=self)
+            embed, view = await self.render(interaction.user, new_role)
+            await interaction.response.edit_message(embed=embed, view=view)
             return await send_log(interaction.guild, interaction.user, new_role,
                                   "إعادة ضبط (اللون والأيقونة)", before, "افتراضي")
 
         if choice == "icon":
             prompt = discord.Embed(
                 title="أيقونة الرول",
-                description="ارسل الحين في هذا الروم **صورة** (PNG/JPG أقل من 256KB) أو **إيموجي**.\n"
+                description=f"ارسل الحين في هذا الروم **صورة** (PNG/JPG أقل من 256KB) أو **إيموجي** للرول {role.mention}.\n"
                             "عندك **60 ثانية**، وبحذف رسالتك بعد التطبيق.",
                 color=BRAND_COLOR,
             )
@@ -341,7 +390,8 @@ class PanelView(discord.ui.View):
             try:
                 msg = await bot.wait_for("message", check=check, timeout=60)
             except asyncio.TimeoutError:
-                return await interaction.edit_original_response(embed=panel_embed(role), view=self)
+                embed, view = await self.render(interaction.user)
+                return await interaction.edit_original_response(embed=embed, view=view)
 
             icon, err = await extract_icon(msg)
             try:
@@ -351,16 +401,15 @@ class PanelView(discord.ui.View):
 
             if not err and on_cooldown(interaction.user.id):
                 err = "هدّي شوي وجرب مرة ثانية."
-            new_role = None
+            new_role, before = None, role_icon_text(role)
             if not err:
-                before = role_icon_text(role)
                 new_role, err = await safe_edit(role, interaction.user, display_icon=icon)
-            if err:
-                e = panel_embed(role)
-                e.description = err
-                return await interaction.edit_original_response(embed=e, view=self)
-            await interaction.edit_original_response(embed=panel_embed(new_role), view=self)
-            await send_log(interaction.guild, interaction.user, new_role, "الأيقونة", before, role_icon_text(new_role))
+            embed, view = await self.render(interaction.user, new_role)
+            if err and embed is not None and view is not None:
+                embed.description = err
+            await interaction.edit_original_response(embed=embed, view=view)
+            if not err:
+                await send_log(interaction.guild, interaction.user, new_role, "الأيقونة", before, role_icon_text(new_role))
 
 
 async def extract_icon(msg: discord.Message):
@@ -385,18 +434,18 @@ async def extract_icon(msg: discord.Message):
 
     if text and len(text) <= 8 and " " not in text and not any(c.isalnum() for c in text):
         return text, None
-    return None, "ما فهمت الرسالة، ارسل صورة أو إيموجي واحد فقط."
+    return None, "ما فهمت الرسالة ، ارسل صورة أو إيموجي واحد فقط."
 
 
 # ══════════════════════════════════════════════
 #  فتح اللوحة
 # ══════════════════════════════════════════════
 async def open_panel(interaction: discord.Interaction):
-    role, err = await get_user_role(interaction.user)
+    roles, err = await get_user_roles(interaction.user)
     if err:
         return await interaction.response.send_message(err, ephemeral=True)
-    panel = PanelView(interaction.guild, interaction.user.id)
-    await interaction.response.send_message(embed=panel_embed(role), view=panel, ephemeral=True)
+    panel = PanelView(interaction.guild, interaction.user.id, roles)
+    await interaction.response.send_message(embed=panel_embed(roles[0], len(roles)), view=panel, ephemeral=True)
 
 
 @bot.tree.command(name="تعديل", description="افتح لوحة تعديل رولك الخاص")
@@ -432,12 +481,12 @@ async def on_message(message: discord.Message):
 
     # ── أمر العضو: تعديل ──
     if content == "تعديل" and message.channel.id == EDIT_CHANNEL_ID:
-        role, err = await get_user_role(message.author)
+        roles, err = await get_user_roles(message.author)
         if err:
             return await temp_reply(message, err)
-        panel = PanelView(message.guild, message.author.id)
+        panel = PanelView(message.guild, message.author.id, roles)
         panel.message = await message.channel.send(
-            content=message.author.mention, embed=panel_embed(role), view=panel,
+            content=message.author.mention, embed=panel_embed(roles[0], len(roles)), view=panel,
             allowed_mentions=discord.AllowedMentions(users=[message.author]),
         )
         try:
@@ -452,7 +501,7 @@ async def on_message(message: discord.Message):
 
     if content.startswith("ربط") and not content.startswith("ربط تلقائي"):
         if not message.mentions or not message.role_mentions:
-            return await message.reply("الاستخدام: `ربط @عضو @رول`", mention_author=False)
+            return await message.reply("الاستخدام: `ربط @عضو @رول` (تقدر تربط أكثر من رول لنفس العضو)", mention_author=False)
         member, role = message.mentions[0], message.role_mentions[0]
         err = check_role(message.guild, role)
         if err:
@@ -462,19 +511,29 @@ async def on_message(message: discord.Message):
         taken = await links.find_one({"guild_id": message.guild.id, "role_id": role.id})
         if taken and taken["user_id"] != member.id:
             return await message.reply(f"هذا الرول مربوط بعضو ثاني (<@{taken['user_id']}>).", mention_author=False)
+        if taken:
+            return await message.reply("هذا الرول مربوط بالعضو من قبل.", mention_author=False)
         await links.update_one(
-            {"_id": f"{message.guild.id}:{member.id}"},
-            {"$set": {"guild_id": message.guild.id, "user_id": member.id, "role_id": role.id}},
+            {"guild_id": message.guild.id, "role_id": role.id},
+            {"$set": {"user_id": member.id}},
             upsert=True,
         )
-        return await message.reply(f"تم ربط {role.mention} بالعضو {member.mention}", mention_author=False)
+        count = await links.count_documents({"guild_id": message.guild.id, "user_id": member.id})
+        return await message.reply(
+            f"تم ربط {role.mention} بالعضو {member.mention} (مجموع رولاته المربوطة: {count})",
+            mention_author=False)
 
     if content.startswith("فك الربط"):
         if not message.mentions:
-            return await message.reply("الاستخدام: `فك الربط @عضو`", mention_author=False)
+            return await message.reply(
+                "الاستخدام: `فك الربط @عضو` (يفك كل رولاته) أو `فك الربط @عضو @رول` (رول واحد)",
+                mention_author=False)
         member = message.mentions[0]
-        res = await links.delete_one({"_id": f"{message.guild.id}:{member.id}"})
-        txt = "تم فك الربط." if res.deleted_count else "هذا العضو ما عنده ربط."
+        flt = {"guild_id": message.guild.id, "user_id": member.id}
+        if message.role_mentions:
+            flt["role_id"] = message.role_mentions[0].id
+        res = await links.delete_many(flt)
+        txt = f"تم فك الربط ({res.deleted_count})." if res.deleted_count else "ما فيه ربط مطابق."
         return await message.reply(txt, mention_author=False)
 
     if content == "قائمة الرولات":
@@ -512,8 +571,8 @@ async def on_message(message: discord.Message):
             owners = [m for m in role.members if not m.bot]
             if len(owners) == 1:
                 await links.update_one(
-                    {"_id": f"{message.guild.id}:{owners[0].id}"},
-                    {"$set": {"guild_id": message.guild.id, "user_id": owners[0].id, "role_id": role.id}},
+                    {"guild_id": message.guild.id, "role_id": role.id},
+                    {"$set": {"user_id": owners[0].id}},
                     upsert=True,
                 )
                 added += 1
