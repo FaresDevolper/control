@@ -63,6 +63,17 @@ TAG_ENFORCE = (os.getenv("TAG_ENFORCE") or "log").strip().lower()
 TAG_SWEEP_MINUTES = env_int("TAG_SWEEP_MINUTES") or 10   # كل كم دقيقة يفحص البوت التاق
 TAG_SUPPORTED = hasattr(discord.User, "primary_guild")   # يحتاج discord.py 2.6 أو أعلى
 
+
+def env_ids(name: str) -> set:
+    """يقرأ قائمة آيديات مفصولة بفاصلة"""
+    return {int(x) for x in (os.getenv(name) or "").replace(" ", "").split(",") if x.isdigit()}
+
+
+# إنشاء الرول الخاص من التكت (من Environment Variables)
+TICKET_ADMIN_ROLE_IDS = env_ids("TICKET_ADMIN_ROLE_IDS")   # رولات أدمن التكت اللي يقدرون يستخدمون الأمر
+TICKET_CATEGORY_IDS = env_ids("TICKET_CATEGORY_IDS")       # كاتيجوري التكتات (اختياري)
+TICKET_NAME_PREFIXES = [p.strip().lower() for p in (os.getenv("TICKET_NAME_PREFIXES") or "ticket").split(",") if p.strip()]
+
 # حالة البوت (Watching وغيرها) من Environment Variables
 STATUS_TEXT = (os.getenv("STATUS_TEXT") or "").strip()          # النص (فاضي = بدون حالة)
 STATUS_TYPE = (os.getenv("STATUS_TYPE") or "watching").strip().lower()   # watching / playing / listening / competing / custom
@@ -1095,6 +1106,118 @@ async def temp_reply(message: discord.Message, text: str, delay: float = 8):
             pass
 
 
+# ══════════════════════════════════════════════
+#  إنشاء الرول الخاص من التكت : رول خاص @عضو الاسم
+#  أدمن التكت يكتب الأمر والبوت ينشئ الرول (بدون صلاحيات) ويحطه في المنطقة
+#  ويعطيه للعضو ويربطه فيه
+# ══════════════════════════════════════════════
+def is_ticket_admin(member: discord.Member) -> bool:
+    if is_staff(member):
+        return True
+    return any(r.id in TICKET_ADMIN_ROLE_IDS for r in member.roles)
+
+
+def is_ticket_channel(channel) -> bool:
+    """هل الروم تكت (حسب الكاتيجوري أو بداية اسم الروم)"""
+    category_id = getattr(channel, "category_id", None)
+    if category_id is None and getattr(channel, "parent", None) is not None:
+        category_id = getattr(channel.parent, "category_id", None)  # لو التكت ثريد
+    if TICKET_CATEGORY_IDS and category_id in TICKET_CATEGORY_IDS:
+        return True
+    name = (getattr(channel, "name", "") or "").lower()
+    return any(name.startswith(p) for p in TICKET_NAME_PREFIXES)
+
+
+async def send_create_log(guild, admin, member, role, channel, name):
+    ch = guild.get_channel(LOG_CHANNEL_ID)
+    if not ch:
+        return
+    e = discord.Embed(title="إنشاء رول خاص", color=BRAND_COLOR, timestamp=discord.utils.utcnow())
+    e.add_field(name="الأدمن", value=f"{admin.mention} (`{admin.id}`)", inline=True)
+    e.add_field(name="العضو", value=f"{member.mention} (`{member.id}`)", inline=True)
+    e.add_field(name="الرول", value=f"{role.mention} (`{name}`)", inline=True)
+    e.add_field(name="التكت", value=channel.mention, inline=False)
+    try:
+        await ch.send(embed=e)
+    except discord.HTTPException:
+        pass
+
+
+async def handle_create_role(message: discord.Message, content: str):
+    author, guild = message.author, message.guild
+    if not is_ticket_admin(author):
+        return  # غير مصرح له : نتجاهل بدون رد
+    no_ping = discord.AllowedMentions.none()
+
+    async def say(text: str):
+        return await message.reply(text, mention_author=False, allowed_mentions=no_ping)
+
+    if not is_ticket_channel(message.channel):
+        return await say("الأمر يشتغل داخل التكتات فقط")
+    if not message.mentions:
+        return await say("الاستخدام : `رول خاص @عضو الاسم`")
+
+    member = message.mentions[0]
+    body = re.sub(r"<@!?\d+>", "", content[len("رول خاص"):])
+    name, err = validate_name(" ".join(body.split()))
+    if err:
+        return await say(err)
+    if member.bot:
+        return await say("ما تقدر تسوي رول لبوت")
+    if member.id == author.id and not is_staff(author):
+        return await say("ما تقدر تسوي رول لنفسك")
+    if on_cooldown(author.id, 3.0):
+        return await say("هدّي شوي وجرب مرة ثانية")
+
+    top, bottom = guild.get_role(ZONE_TOP_ROLE_ID), guild.get_role(ZONE_BOTTOM_ROLE_ID)
+    if not top or not bottom:
+        return await say("حدد `ZONE_TOP_ROLE_ID` و `ZONE_BOTTOM_ROLE_ID` أول")
+    if not guild.me.guild_permissions.manage_roles:
+        return await say("البوت ما عنده صلاحية إدارة الرولات")
+    if len(guild.roles) >= 250:
+        return await say("وصل السيرفر لحد الرولات (250) كلم الإدارة")
+    if tag_mode() == "on":
+        fresh = await fetch_fresh(guild, member.id) or member
+        if not member_has_tag(fresh):
+            return await say(f"{member.mention} ما حاط تاق السيرفر، لازم يحطه قبل ما يستلم الرول")
+
+    # إنشاء الرول بدون أي صلاحيات ثم نقله لمنطقة الرولات الخاصة
+    try:
+        role = await guild.create_role(
+            name=name, permissions=discord.Permissions.none(), colour=discord.Colour.default(),
+            hoist=False, mentionable=False,
+            reason=f"رول خاص أنشأه {author} ({author.id}) للعضو {member} ({member.id})",
+        )
+    except discord.HTTPException:
+        return await say("ما قدرت أنشئ الرول، كلم الإدارة")
+
+    try:
+        role = await role.edit(position=bottom.position + 1, reason="نقل الرول الخاص لمنطقة الرولات الخاصة")
+        problem = check_role(guild, role)
+        if problem:
+            raise ValueError(problem)
+        await member.add_roles(role, reason=f"رول خاص من {author} ({author.id})")
+    except (discord.HTTPException, ValueError) as e:
+        try:
+            await role.delete(reason="تراجع : فشل إعداد الرول الخاص")
+        except discord.HTTPException:
+            pass
+        detail = str(e) if isinstance(e, ValueError) else "ما قدرت أعطي الرول أو أنقله لمكانه"
+        return await say(f"ما تم إنشاء الرول : {detail}")
+
+    await links.update_one(
+        {"guild_id": guild.id, "role_id": role.id},
+        {"$set": {"user_id": member.id}},
+        upsert=True,
+    )
+    await send_create_log(guild, author, member, role, message.channel, name)
+    text = f"تم إنشاء الرول {role.mention} وربطه بالعضو {member.mention}"
+    if EDIT_CHANNEL_ID:
+        text += f"\nيقدر يعدله بنفسه من <#{EDIT_CHANNEL_ID}> بكتابة تعديل"
+    await message.reply(text, mention_author=False,
+                        allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[member]))
+
+
 @bot.event
 async def on_message(message: discord.Message):
     if message.author.bot or not message.guild:
@@ -1119,6 +1242,10 @@ async def on_message(message: discord.Message):
         except discord.HTTPException:
             pass
         return
+
+    # ── أمر أدمن التكت : رول خاص @عضو الاسم ──
+    if content.startswith("رول خاص"):
+        return await handle_create_role(message, content)
 
     # ── أوامر الإدارة ──
     if not is_staff(message.author):
