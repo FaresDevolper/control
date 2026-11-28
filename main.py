@@ -31,6 +31,12 @@ MAX_NAME_LEN = 32
 BANNED_WORDS = [w.strip().lower() for w in os.getenv("BANNED_WORDS", "").split(",") if w.strip()]
 BRAND_COLOR = 0xA3A1D1
 
+# نمط اللوحة: v2 = بطاقة حديثة (Components V2)  |  embed = إيمبد (النمط القديم)
+# للتبديل غيّر المتغير PANEL_STYLE في Render (v2 أو embed) واحفظ
+PANEL_STYLE = (os.getenv("PANEL_STYLE") or "v2").strip().lower()
+V2 = PANEL_STYLE != "embed" and hasattr(discord.ui, "LayoutView")
+BaseView = discord.ui.LayoutView if V2 else discord.ui.View
+
 # صلاحيات خطيرة: أي رول فيها ما ينربط ولا ينعدل
 DANGEROUS = discord.Permissions(
     administrator=True, manage_guild=True, manage_roles=True, manage_channels=True,
@@ -221,6 +227,65 @@ def panel_embed(role: discord.Role, total: int = 1) -> discord.Embed:
 # ══════════════════════════════════════════════
 #  اللوحة (كلها قوائم منسدلة)
 # ══════════════════════════════════════════════
+def build_container(embed: discord.Embed, selects: list):
+    """يحوّل الإيمبد + القوائم إلى بطاقة Components V2"""
+    ui = discord.ui
+    head = []
+    if embed.title:
+        head.append(f"## {embed.title}")
+    if embed.description:
+        head.append(embed.description)
+    head_text = ui.TextDisplay("\n".join(head)) if head else None
+    info_text = None
+    if embed.fields:
+        info_text = ui.TextDisplay("\n".join(f"**{f.name}:** {f.value}" for f in embed.fields))
+
+    items = []
+    thumb = embed.thumbnail.url if embed.thumbnail else None
+    if thumb and (head_text or info_text):
+        items.append(ui.Section(*[t for t in (head_text, info_text) if t], accessory=ui.Thumbnail(thumb)))
+    else:
+        if head_text:
+            items.append(head_text)
+        if info_text:
+            items.append(ui.Separator())
+            items.append(info_text)
+    if embed.footer and embed.footer.text:
+        items.append(ui.TextDisplay(f"-# {embed.footer.text}"))
+    if selects:
+        items.append(ui.Separator())
+        for sel in selects:
+            items.append(ui.ActionRow(sel))
+    return ui.Container(*items, accent_colour=embed.colour)
+
+
+class Screen(BaseView):
+    """شاشة تعرض إيمبد (نمط embed) أو بطاقة (نمط v2) مع القوائم"""
+
+    def show(self, embed: discord.Embed, selects: list):
+        self.clear_items()
+        self.embed = embed
+        if V2:
+            self.add_item(build_container(embed, list(selects)))
+        else:
+            for sel in selects:
+                self.add_item(sel)
+
+    def payload(self) -> dict:
+        return {"view": self} if V2 else {"embed": self.embed, "view": self}
+
+
+class StaticScreen(Screen):
+    """شاشة بدون قوائم (رسائل الطلب والإغلاق)"""
+
+    def __init__(self, embed: discord.Embed):
+        super().__init__(timeout=None)
+        self.show(embed, [])
+
+    def payload(self) -> dict:
+        return {"view": self} if V2 else {"embed": self.embed, "view": None}
+
+
 class NameModal(discord.ui.Modal, title="تغيير اسم الرول"):
     new_name = discord.ui.TextInput(label="الاسم الجديد", min_length=1, max_length=MAX_NAME_LEN)
 
@@ -240,8 +305,8 @@ class NameModal(discord.ui.Modal, title="تغيير اسم الرول"):
         new_role, err = await safe_edit(self.role, interaction.user, name=name)
         if err:
             return await interaction.response.send_message(err, ephemeral=True)
-        embed, view = await self.panel.render(interaction.user, new_role)
-        await interaction.response.edit_message(embed=embed, view=view)
+        payload = await self.panel.render(interaction.user, new_role)
+        await interaction.response.edit_message(**payload)
         await send_log(interaction.guild, interaction.user, new_role, "الاسم", before, name)
 
 
@@ -267,13 +332,13 @@ async def apply_color(interaction, panel, role, value: int):
     new_role, err = await safe_edit(role, interaction.user, colour=discord.Colour(value))
     if err:
         return await interaction.response.send_message(err, ephemeral=True)
-    embed, view = await panel.render(interaction.user, new_role)
-    await interaction.response.edit_message(embed=embed, view=view)
+    payload = await panel.render(interaction.user, new_role)
+    await interaction.response.edit_message(**payload)
     await send_log(interaction.guild, interaction.user, new_role, "اللون", before, f"#{value:06X}")
 
 
-class ColorView(discord.ui.View):
-    def __init__(self, panel, role):
+class ColorView(Screen):
+    def __init__(self, panel, role, embed):
         super().__init__(timeout=300)
         self.panel = panel
         self.role = role
@@ -282,7 +347,7 @@ class ColorView(discord.ui.View):
         options.append(discord.SelectOption(label="رجوع", value="back", description="الرجوع للوحة الرئيسية"))
         sel = discord.ui.Select(placeholder="اختر اللون المناسب لك", options=options)
         sel.callback = self.on_select
-        self.add_item(sel)
+        self.show(embed, [sel])
 
     async def interaction_check(self, interaction):
         if interaction.user.id != self.panel.owner_id:
@@ -293,15 +358,15 @@ class ColorView(discord.ui.View):
     async def on_select(self, interaction: discord.Interaction):
         value = interaction.data["values"][0]
         if value == "back":
-            embed, view = await self.panel.render(interaction.user)
-            return await interaction.response.edit_message(embed=embed, view=view)
+            payload = await self.panel.render(interaction.user)
+            return await interaction.response.edit_message(**payload)
         if value == "hex":
             return await interaction.response.send_modal(HexModal(self.panel, self.role))
         await apply_color(interaction, self.panel, self.role, int(value, 16))
 
 
-class WithdrawView(discord.ui.View):
-    def __init__(self, panel, role, members: list):
+class WithdrawView(Screen):
+    def __init__(self, panel, role, members: list, embed):
         super().__init__(timeout=300)
         self.panel = panel
         self.role = role
@@ -312,7 +377,7 @@ class WithdrawView(discord.ui.View):
         options.append(discord.SelectOption(label="رجوع", value="back", description="الرجوع للوحة الرئيسية"))
         sel = discord.ui.Select(placeholder="اختر الشخص اللي تبي تسحب منه الرول", options=options)
         sel.callback = self.on_select
-        self.add_item(sel)
+        self.show(embed, [sel])
 
     async def interaction_check(self, interaction):
         if interaction.user.id != self.panel.owner_id:
@@ -323,8 +388,8 @@ class WithdrawView(discord.ui.View):
     async def on_select(self, interaction: discord.Interaction):
         value = interaction.data["values"][0]
         if value == "back":
-            embed, view = await self.panel.render(interaction.user)
-            return await interaction.response.edit_message(embed=embed, view=view)
+            payload = await self.panel.render(interaction.user)
+            return await interaction.response.edit_message(**payload)
 
         if on_cooldown(interaction.user.id):
             return await interaction.response.send_message("هدّي شوي وجرب مرة ثانية", ephemeral=True)
@@ -351,13 +416,11 @@ class WithdrawView(discord.ui.View):
                                      f"تم السحب ({left}/{MAX_SHARES} متبقي)")
                 note = f"✅ تم سحب الرول {role.mention} من {target.mention}"
 
-        embed, view = await self.panel.render(interaction.user)
-        if view is not None:
-            embed.description = note
-        await interaction.response.edit_message(embed=embed, view=view)
+        payload = await self.panel.render(interaction.user, note=note)
+        await interaction.response.edit_message(**payload)
 
 
-class PanelView(discord.ui.View):
+class PanelView(Screen):
     def __init__(self, guild: discord.Guild, owner_id: int, roles: list):
         super().__init__(timeout=300)
         self.guild = guild
@@ -366,16 +429,18 @@ class PanelView(discord.ui.View):
         self.selected_id = roles[0].id
         self.rebuild(roles)
 
-    def rebuild(self, roles: list):
-        self.clear_items()
+    def rebuild(self, roles: list, note: str | None = None):
+        role = next((r for r in roles if r.id == self.selected_id), roles[0])
+        self.selected_id = role.id
+        selects = []
         if len(roles) > 1:
             opts = [
                 discord.SelectOption(label=r.name[:100], value=str(r.id), default=(r.id == self.selected_id))
                 for r in roles[:25]
             ]
-            pick = discord.ui.Select(placeholder="اختر الرول الذي تريد تعديله", options=opts, row=0)
+            pick = discord.ui.Select(placeholder="اختر الرول الذي تريد تعديله", options=opts)
             pick.callback = self.on_pick
-            self.add_item(pick)
+            selects.append(pick)
 
         options = [
             discord.SelectOption(label="تغيير الاسم", value="name", description="عدّل اسم رولك"),
@@ -385,27 +450,30 @@ class PanelView(discord.ui.View):
             options.append(discord.SelectOption(label="تغيير الأيقونة", value="icon",
                                                 description="صورة أو إيموجي بجانب اسم الرول"))
         options.append(discord.SelectOption(label="مشاركة الرول", value="share",
-                                            description=f"اعطِ رولك لشخصين كحد أقصى"))
+                                            description="اعطِ رولك لشخصين كحد أقصى"))
         options.append(discord.SelectOption(label="سحب الرول", value="withdraw",
                                             description="اسحب رولك من شخص أعطيته إياه"))
         options.append(discord.SelectOption(label="إعادة ضبط", value="reset",
                                             description="يرجع اللون الافتراضي ويشيل الأيقونة"))
         options.append(discord.SelectOption(label="إغلاق", value="close", description="إغلاق اللوحة"))
-        main = discord.ui.Select(placeholder="اختر ما تريد تعديله", options=options, row=1)
+        main = discord.ui.Select(placeholder="اختر ما تريد تعديله", options=options)
         main.callback = self.on_main
-        self.add_item(main)
+        selects.append(main)
 
-    async def render(self, member: discord.Member, updated: discord.Role | None = None):
-        """يحدّث القائمة ويرجع (الإيمبد، الواجهة)"""
+        embed = panel_embed(role, len(roles))
+        if note:
+            embed.description = note
+        self.show(embed, selects)
+
+    async def render(self, member: discord.Member, updated: discord.Role | None = None, note: str | None = None):
+        """يحدّث اللوحة ويرجع بيانات الإرسال (kwargs)"""
         roles, err = await get_user_roles(member)
         if updated:
             roles = [updated if r.id == updated.id else r for r in roles]
         if not roles:
-            return discord.Embed(description=err, color=BRAND_COLOR), None
-        role = next((r for r in roles if r.id == self.selected_id), roles[0])
-        self.selected_id = role.id
-        self.rebuild(roles)
-        return panel_embed(role, len(roles)), self
+            return StaticScreen(discord.Embed(description=err, color=BRAND_COLOR)).payload()
+        self.rebuild(roles, note)
+        return self.payload()
 
     async def interaction_check(self, interaction: discord.Interaction):
         if interaction.user.id != self.owner_id:
@@ -422,8 +490,8 @@ class PanelView(discord.ui.View):
 
     async def on_pick(self, interaction: discord.Interaction):
         self.selected_id = int(interaction.data["values"][0])
-        embed, view = await self.render(interaction.user)
-        await interaction.response.edit_message(embed=embed, view=view)
+        payload = await self.render(interaction.user)
+        await interaction.response.edit_message(**payload)
 
     async def on_main(self, interaction: discord.Interaction):
         choice = interaction.data["values"][0]
@@ -436,7 +504,8 @@ class PanelView(discord.ui.View):
                 except discord.HTTPException:
                     pass
             else:
-                await interaction.response.edit_message(content="تم إغلاق اللوحة", embed=None, view=None)
+                await interaction.response.edit_message(
+                    **StaticScreen(discord.Embed(description="تم إغلاق اللوحة", color=BRAND_COLOR)).payload())
             return self.stop()
 
         roles, err = await get_user_roles(interaction.user)
@@ -449,7 +518,8 @@ class PanelView(discord.ui.View):
             return await interaction.response.send_modal(NameModal(self, role))
 
         if choice == "color":
-            return await interaction.response.edit_message(embed=panel_embed(role, len(roles)), view=ColorView(self, role))
+            return await interaction.response.edit_message(
+                **ColorView(self, role, panel_embed(role, len(roles))).payload())
 
         if choice == "reset":
             if on_cooldown(interaction.user.id):
@@ -461,8 +531,8 @@ class PanelView(discord.ui.View):
             new_role, err = await safe_edit(role, interaction.user, **kwargs)
             if err:
                 return await interaction.response.send_message(err, ephemeral=True)
-            embed, view = await self.render(interaction.user, new_role)
-            await interaction.response.edit_message(embed=embed, view=view)
+            payload = await self.render(interaction.user, new_role)
+            await interaction.response.edit_message(**payload)
             return await send_log(interaction.guild, interaction.user, new_role,
                                   "إعادة ضبط (اللون والأيقونة)", before, "افتراضي")
 
@@ -477,7 +547,7 @@ class PanelView(discord.ui.View):
                             + "\n\nاختر من القائمة الشخص اللي تبي تسحب منه الرول",
                 color=BRAND_COLOR,
             )
-            return await interaction.response.edit_message(embed=e, view=WithdrawView(self, role, members))
+            return await interaction.response.edit_message(**WithdrawView(self, role, members, e).payload())
 
         if choice == "share":
             current = await shares_for(interaction.guild, role)
@@ -485,7 +555,7 @@ class PanelView(discord.ui.View):
                 await send_share_log(interaction.guild, interaction.user, role, None,
                                      f"رفض: الرول مع {len(current)} أشخاص (الحد {MAX_SHARES})")
                 return await interaction.response.send_message(
-                    "رولك مع شخصين ، ما يمديك تزيد تواصل مع إدارة السيرفر", ephemeral=True)
+                    "رولك مع شخصين، ما يمديك تزيد، تواصل مع إدارة السيرفر", ephemeral=True)
 
             prompt = discord.Embed(
                 title="مشاركة الرول",
@@ -494,7 +564,7 @@ class PanelView(discord.ui.View):
                             "عندك **60 ثانية**",
                 color=BRAND_COLOR,
             )
-            await interaction.response.edit_message(embed=prompt, view=None)
+            await interaction.response.edit_message(**StaticScreen(prompt).payload())
 
             def check(m: discord.Message):
                 return m.author.id == interaction.user.id and m.channel.id == interaction.channel_id
@@ -502,8 +572,8 @@ class PanelView(discord.ui.View):
             try:
                 msg = await bot.wait_for("message", check=check, timeout=60)
             except asyncio.TimeoutError:
-                embed, view = await self.render(interaction.user)
-                return await interaction.edit_original_response(embed=embed, view=view)
+                payload = await self.render(interaction.user)
+                return await interaction.edit_original_response(**payload)
 
             target = msg.mentions[0] if msg.mentions else None
             try:
@@ -513,7 +583,7 @@ class PanelView(discord.ui.View):
 
             note = None
             if target is None:
-                note = "ما لقيت منشن في رسالتك ، جرب من جديد"
+                note = "ما لقيت منشن في رسالتك، جرب من جديد"
             elif target.bot:
                 note = "ما تقدر تعطي الرول لبوت"
             elif target.id == interaction.user.id:
@@ -525,7 +595,7 @@ class PanelView(discord.ui.View):
                 if len(current) >= MAX_SHARES:
                     await send_share_log(interaction.guild, interaction.user, role, target,
                                          f"رفض: الرول مع {len(current)} أشخاص (الحد {MAX_SHARES})")
-                    note = "رولك مع شخصين، ما يمديك تزيد تواصل مع إدارة السيرفر"
+                    note = "رولك مع شخصين، ما يمديك تزيد، تواصل مع إدارة السيرفر"
                 else:
                     try:
                         await target.add_roles(role, reason=f"مشاركة رول خاص من {interaction.user} ({interaction.user.id})")
@@ -540,10 +610,8 @@ class PanelView(discord.ui.View):
                                              f"تم الإعطاء ({len(current) + 1}/{MAX_SHARES})")
                         note = f"✅ تم إعطاء {target.mention} الرول {role.mention} ({len(current) + 1}/{MAX_SHARES})"
 
-            embed, view = await self.render(interaction.user)
-            if view is not None:
-                embed.description = note
-            return await interaction.edit_original_response(embed=embed, view=view)
+            payload = await self.render(interaction.user, note=note)
+            return await interaction.edit_original_response(**payload)
 
         if choice == "icon":
             prompt = discord.Embed(
@@ -552,7 +620,7 @@ class PanelView(discord.ui.View):
                             "عندك **60 ثانية**، وبحذف رسالتك بعد التطبيق",
                 color=BRAND_COLOR,
             )
-            await interaction.response.edit_message(embed=prompt, view=None)
+            await interaction.response.edit_message(**StaticScreen(prompt).payload())
 
             def check(m: discord.Message):
                 return m.author.id == interaction.user.id and m.channel.id == interaction.channel_id
@@ -560,8 +628,8 @@ class PanelView(discord.ui.View):
             try:
                 msg = await bot.wait_for("message", check=check, timeout=60)
             except asyncio.TimeoutError:
-                embed, view = await self.render(interaction.user)
-                return await interaction.edit_original_response(embed=embed, view=view)
+                payload = await self.render(interaction.user)
+                return await interaction.edit_original_response(**payload)
 
             icon, err = await extract_icon(msg)
             try:
@@ -574,10 +642,8 @@ class PanelView(discord.ui.View):
             new_role, before = None, role_icon_text(role)
             if not err:
                 new_role, err = await safe_edit(role, interaction.user, display_icon=icon)
-            embed, view = await self.render(interaction.user, new_role)
-            if err and embed is not None and view is not None:
-                embed.description = err
-            await interaction.edit_original_response(embed=embed, view=view)
+            payload = await self.render(interaction.user, new_role, note=err)
+            await interaction.edit_original_response(**payload)
             if not err:
                 await send_log(interaction.guild, interaction.user, new_role, "الأيقونة", before, role_icon_text(new_role))
 
@@ -615,7 +681,7 @@ async def open_panel(interaction: discord.Interaction):
     if err:
         return await interaction.response.send_message(err, ephemeral=True)
     panel = PanelView(interaction.guild, interaction.user.id, roles)
-    await interaction.response.send_message(embed=panel_embed(roles[0], len(roles)), view=panel, ephemeral=True)
+    await interaction.response.send_message(**panel.payload(), ephemeral=True)
 
 
 @bot.tree.command(name="تعديل", description="افتح لوحة تعديل رولك الخاص")
@@ -655,10 +721,13 @@ async def on_message(message: discord.Message):
         if err:
             return await temp_reply(message, err)
         panel = PanelView(message.guild, message.author.id, roles)
-        panel.message = await message.channel.send(
-            content=message.author.mention, embed=panel_embed(roles[0], len(roles)), view=panel,
-            allowed_mentions=discord.AllowedMentions(users=[message.author]),
-        )
+        kw = panel.payload()
+        if V2:
+            kw["allowed_mentions"] = discord.AllowedMentions.none()  # منع منشن الرول عند الإرسال
+        else:
+            kw["content"] = message.author.mention
+            kw["allowed_mentions"] = discord.AllowedMentions(users=[message.author])
+        panel.message = await message.channel.send(**kw)
         try:
             await message.delete()
         except discord.HTTPException:
