@@ -57,10 +57,37 @@ PRESET_COLORS = [
     ("أبيض", "FFFFFF"), ("أسود", "010101"),
 ]
 
+# حالة البوت (Watching وغيرها) من Environment Variables
+STATUS_TEXT = (os.getenv("STATUS_TEXT") or "").strip()          # النص (فاضي = بدون حالة)
+STATUS_TYPE = (os.getenv("STATUS_TYPE") or "watching").strip().lower()   # watching / playing / listening / competing / custom
+STATUS_STATE = (os.getenv("STATUS_STATE") or "online").strip().lower()   # online / idle / dnd / invisible
+
+
+def make_presence():
+    states = {
+        "online": discord.Status.online, "idle": discord.Status.idle,
+        "dnd": discord.Status.dnd, "invisible": discord.Status.invisible,
+    }
+    status = states.get(STATUS_STATE, discord.Status.online)
+    if not STATUS_TEXT:
+        return None, status
+    if STATUS_TYPE == "custom":
+        return discord.CustomActivity(name=STATUS_TEXT), status
+    types = {
+        "watching": discord.ActivityType.watching, "playing": discord.ActivityType.playing,
+        "listening": discord.ActivityType.listening, "competing": discord.ActivityType.competing,
+    }
+    activity = discord.Activity(type=types.get(STATUS_TYPE, discord.ActivityType.watching), name=STATUS_TEXT)
+    return activity, status
+
+
+ACTIVITY, PRESENCE = make_presence()
+
 intents = discord.Intents.default()
 intents.members = True
 intents.message_content = True
-bot = commands.Bot(command_prefix="\u200b!", intents=intents, help_command=None)
+bot = commands.Bot(command_prefix="\u200b!", intents=intents, help_command=None,
+                   activity=ACTIVITY, status=PRESENCE)
 
 mongo = AsyncIOMotorClient(MONGO_URI)
 links = mongo["rav_roles"]["links"]
