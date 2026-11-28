@@ -1192,7 +1192,11 @@ async def handle_create_role(message: discord.Message, content: str):
         return await say("ما قدرت أنشئ الرول، كلم الإدارة")
 
     try:
+        await asyncio.sleep(2)
+        bottom = guild.get_role(ZONE_BOTTOM_ROLE_ID) or bottom
         role = await role.edit(position=bottom.position + 1, reason="نقل الرول الخاص لمنطقة الرولات الخاصة")
+        await asyncio.sleep(2)
+        role = guild.get_role(role.id) or role
         problem = check_role(guild, role)
         if problem:
             raise ValueError(problem)
