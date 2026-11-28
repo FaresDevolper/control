@@ -172,6 +172,21 @@ def parse_hex(text: str):
     return value if value != 0 else 0x010101  # 000000 في ديسكورد = بدون لون
 
 
+def can_gradient(guild: discord.Guild) -> bool:
+    return "ENHANCED_ROLE_COLORS" in guild.features
+
+
+def role_color_text(role: discord.Role) -> str:
+    """نص لون الرول (لون واحد أو لونين)"""
+    if not role.color.value:
+        return "افتراضي"
+    text = f"#{role.color.value:06X}"
+    second = role.secondary_colour
+    if second is not None:
+        text += f" + #{second.value:06X}"
+    return text
+
+
 def role_icon_text(role: discord.Role) -> str:
     if role.icon:
         return "صورة مخصصة"
@@ -295,7 +310,7 @@ def panel_embed(role: discord.Role, total: int = 1, thumb: bool = True) -> disco
         color=role.color if role.color.value else BRAND_COLOR,
     )
     e.add_field(name="الاسم", value=role.mention, inline=True)
-    e.add_field(name="اللون", value=f"`#{role.color.value:06X}`" if role.color.value else "`افتراضي`", inline=True)
+    e.add_field(name="اللون", value=f"`{role_color_text(role)}`", inline=True)
     e.add_field(name="الأيقونة", value=role_icon_text(role), inline=True)
     if role.icon and thumb:
         e.set_thumbnail(url=role.icon.url)
@@ -403,6 +418,8 @@ class NameModal(discord.ui.Modal, title="تغيير اسم الرول"):
 
 class HexModal(discord.ui.Modal, title="لون مخصص (HEX)"):
     code = discord.ui.TextInput(label="كود اللون", placeholder="#A3A1D1", min_length=6, max_length=7)
+    code2 = discord.ui.TextInput(label="اللون الثاني (اختياري للتدرج)", placeholder="#FF6FA8",
+                                 min_length=6, max_length=7, required=False)
 
     def __init__(self, panel, role):
         super().__init__()
@@ -413,19 +430,32 @@ class HexModal(discord.ui.Modal, title="لون مخصص (HEX)"):
         value = parse_hex(self.code.value)
         if value is None:
             return await interaction.response.send_message("كود غير صحيح، مثال : `#A3A1D1`", ephemeral=True)
-        await apply_color(interaction, self.panel, self.role, value)
+        value2 = None
+        if self.code2.value.strip():
+            value2 = parse_hex(self.code2.value)
+            if value2 is None:
+                return await interaction.response.send_message("كود اللون الثاني غير صحيح، مثال : `#FF6FA8`",
+                                                               ephemeral=True)
+            if not can_gradient(interaction.guild):
+                return await interaction.response.send_message("اللونين غير متاحة حالياً في السيرفر", ephemeral=True)
+        await apply_color(interaction, self.panel, self.role, value, value2)
 
 
-async def apply_color(interaction, panel, role, value: int):
+async def apply_color(interaction, panel, role, value: int, value2: int | None = None):
     if on_cooldown(interaction.user.id):
         return await interaction.response.send_message("هدّي شوي وجرب مرة ثانية", ephemeral=True)
-    before = f"#{role.color.value:06X}" if role.color.value else "افتراضي"
-    new_role, err = await safe_edit(role, interaction.user, colour=discord.Colour(value))
+    before = role_color_text(role)
+    kwargs = {"colour": discord.Colour(value)}
+    if can_gradient(interaction.guild):
+        # None = يشيل التدرج ويرجع لون واحد
+        kwargs["secondary_colour"] = None if value2 is None else discord.Colour(value2)
+    new_role, err = await safe_edit(role, interaction.user, **kwargs)
     if err:
         return await interaction.response.send_message(err, ephemeral=True)
     payload = await panel.render(interaction.user, new_role)
     await interaction.response.edit_message(**payload)
-    await send_log(interaction.guild, interaction.user, new_role, "اللون", before, f"#{value:06X}")
+    after = f"#{value:06X}" + ("" if value2 is None else f" + #{value2:06X}")
+    await send_log(interaction.guild, interaction.user, new_role, "اللون", before, after)
 
 
 class ColorView(Screen):
@@ -626,8 +656,10 @@ class PanelView(Screen):
         if choice == "reset":
             if on_cooldown(interaction.user.id):
                 return await interaction.response.send_message("هدّي شوي وجرب مرة ثانية", ephemeral=True)
-            before = (f"#{role.color.value:06X}" if role.color.value else "افتراضي") + " + " + role_icon_text(role)
+            before = role_color_text(role) + " + " + role_icon_text(role)
             kwargs = {"colour": discord.Colour.default()}
+            if can_gradient(interaction.guild):
+                kwargs["secondary_colour"] = None
             if can_icons(interaction.guild):
                 kwargs["display_icon"] = None
             new_role, err = await safe_edit(role, interaction.user, **kwargs)
