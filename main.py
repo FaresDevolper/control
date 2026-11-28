@@ -57,6 +57,12 @@ PRESET_COLORS = [
     ("أبيض", "FFFFFF"), ("أسود", "010101"),
 ]
 
+# شرط تاق السيرفر (من Environment Variables)
+# TAG_ENFORCE : off = متوقف | log = تسجيل فقط بدون منع أو سحب (للتجربة) | on = تطبيق كامل
+TAG_ENFORCE = (os.getenv("TAG_ENFORCE") or "log").strip().lower()
+TAG_SWEEP_MINUTES = env_int("TAG_SWEEP_MINUTES") or 10   # كل كم دقيقة يفحص البوت التاق
+TAG_SUPPORTED = hasattr(discord.User, "primary_guild")   # يحتاج discord.py 2.6 أو أعلى
+
 # حالة البوت (Watching وغيرها) من Environment Variables
 STATUS_TEXT = (os.getenv("STATUS_TEXT") or "").strip()          # النص (فاضي = بدون حالة)
 STATUS_TYPE = (os.getenv("STATUS_TYPE") or "watching").strip().lower()   # watching / playing / listening / competing / custom
@@ -93,6 +99,7 @@ mongo = AsyncIOMotorClient(MONGO_URI)
 links = mongo["rav_roles"]["links"]
 shares = mongo["rav_roles"]["shares"]  # {guild_id, role_id, owner_id, user_id}
 MAX_SHARES = 2  # _id = "guild:user" -> {guild_id, user_id, role_id}
+tag_state = mongo["rav_roles"]["tag_state"]  # {_id, guild_id, user_id, roles, shared, at} رولات انسحبت بسبب التاق
 
 cooldowns: dict[int, float] = {}
 
@@ -130,6 +137,9 @@ def check_role(guild: discord.Guild, role: discord.Role):
 
 async def get_user_roles(member: discord.Member):
     """يرجع (قائمة الرولات المربوطة الصالحة، رسالة خطأ)"""
+    gate = await tag_gate(member)  # شرط تاق السيرفر
+    if gate:
+        return [], gate
     seen, roles = set(), []
     total = 0
     async for d in links.find({"guild_id": member.guild.id, "user_id": member.id}):
@@ -196,6 +206,9 @@ def role_icon_text(role: discord.Role) -> str:
 
 
 async def safe_edit(role: discord.Role, member: discord.Member, **kwargs):
+    gate = await tag_gate(member)  # شرط تاق السيرفر
+    if gate:
+        return None, gate
     err = check_role(role.guild, role)
     if err:
         return None, err
@@ -251,6 +264,220 @@ async def send_share_log(guild, owner, role, target, result):
         await ch.send(embed=e)
     except discord.HTTPException:
         pass
+
+
+# ══════════════════════════════════════════════
+#  شرط تاق السيرفر
+#  بدون التاق : ما يقدر يتحكم برولاته الخاصة
+#  لما يشيل التاق : تنسحب رولاته المربوطة (ورولات اللي شاركها معهم)
+#  لما يرجع التاق : ترجع له تلقائياً
+# ══════════════════════════════════════════════
+TAG_MSG = "حط تاق السيرفر للتحكم برولك الخاص"
+tag_locks: dict[int, asyncio.Lock] = {}
+tag_logged: set[int] = set()  # أعضاء سُجّل لهم تنبيه في وضع log (عشان ما يتكرر)
+
+
+def tag_mode() -> str:
+    """off = متوقف | log = تسجيل فقط | on = تطبيق كامل"""
+    if not TAG_SUPPORTED:
+        return "off"
+    return TAG_ENFORCE if TAG_ENFORCE in ("off", "log", "on") else "log"
+
+
+def member_has_tag(member) -> bool:
+    """هل العضو معروض عنده تاق هذا السيرفر"""
+    pg = getattr(member, "primary_guild", None)
+    if pg is None:
+        pg = getattr(getattr(member, "_user", None), "primary_guild", None)
+    return bool(pg and pg.id == member.guild.id and pg.identity_enabled)
+
+
+async def fetch_fresh(guild: discord.Guild, user_id: int):
+    """يجيب بيانات العضو من ديسكورد مباشرة (مو من الذاكرة)"""
+    try:
+        return await guild.fetch_member(user_id)
+    except discord.HTTPException:
+        return None
+
+
+async def send_tag_log(guild, member, title, result, roles=None, shared=None):
+    ch = guild.get_channel(LOG_CHANNEL_ID)
+    if not ch:
+        return
+    e = discord.Embed(title=title, color=BRAND_COLOR, timestamp=discord.utils.utcnow())
+    e.add_field(name="العضو", value=f"{member.mention} (`{member.id}`)", inline=True)
+    if roles:
+        e.add_field(name="الرولات", value=" ".join(r.mention for r in roles)[:1000], inline=True)
+    if shared:
+        e.add_field(name="الأشخاص المشاركين", value=" ".join(shared)[:1000], inline=False)
+    e.add_field(name="النتيجة", value=result, inline=False)
+    try:
+        await ch.send(embed=e)
+    except discord.HTTPException:
+        pass
+
+
+async def tag_strip(guild: discord.Guild, member: discord.Member, held: list):
+    """يسحب الرولات المربوطة من العضو ومن اللي شاركها معهم، ويحفظها عشان ترجع"""
+    key = f"{guild.id}:{member.id}"
+    held_ids = [r.id for r in held]
+    shared_docs = [d async for d in shares.find({"guild_id": guild.id, "role_id": {"$in": held_ids}})]
+
+    old = await tag_state.find_one({"_id": key}) or {}
+    all_roles = sorted(set(old.get("roles", [])) | set(held_ids))
+    all_shared = {(s["role_id"], s["user_id"]) for s in old.get("shared", [])}
+    all_shared |= {(d["role_id"], d["user_id"]) for d in shared_docs}
+    await tag_state.update_one(
+        {"_id": key},
+        {"$set": {"guild_id": guild.id, "user_id": member.id, "roles": all_roles,
+                  "shared": [{"role_id": r, "user_id": u} for r, u in sorted(all_shared)],
+                  "at": discord.utils.utcnow()}},
+        upsert=True,
+    )
+
+    problems = []
+    try:
+        await member.remove_roles(*held, reason="سحب الرولات الخاصة لأن تاق السيرفر انشال")
+    except discord.HTTPException:
+        problems.append("فشل سحب الرولات من صاحبها")
+
+    shared_names = []
+    for d in shared_docs:
+        role, target = guild.get_role(d["role_id"]), guild.get_member(d["user_id"])
+        if role and target and role in target.roles:
+            try:
+                await target.remove_roles(role, reason="سحب رول مشترك لأن صاحبه شال تاق السيرفر")
+                shared_names.append(target.mention)
+            except discord.HTTPException:
+                problems.append(f"فشل سحب الرول من {target.mention}")
+
+    if not problems:
+        await shares.delete_many({"guild_id": guild.id, "role_id": {"$in": held_ids}})
+    result = "تم سحب الرولات" if not problems else "تم السحب جزئياً : " + " | ".join(problems)
+    await send_tag_log(guild, member, "سحب رولات بسبب التاق", result, roles=held, shared=shared_names)
+
+
+async def tag_restore(guild: discord.Guild, member: discord.Member):
+    """يرجع للعضو رولاته (ورولات اللي شاركها معهم) بعد ما يرجع التاق"""
+    key = f"{guild.id}:{member.id}"
+    doc = await tag_state.find_one({"_id": key})
+    if not doc:
+        return
+    await tag_state.delete_one({"_id": key})
+
+    given, shared_names = [], []
+    for rid in doc.get("roles", []):
+        role = guild.get_role(rid)
+        still_linked = await links.find_one({"guild_id": guild.id, "role_id": rid, "user_id": member.id})
+        if role is None or not still_linked:
+            continue
+        if role not in member.roles:
+            try:
+                await member.add_roles(role, reason="إرجاع الرول الخاص بعد ما رجع تاق السيرفر")
+            except discord.HTTPException:
+                continue
+        given.append(role)
+
+    given_ids = {r.id for r in given}
+    for s in doc.get("shared", []):
+        role, target = guild.get_role(s["role_id"]), guild.get_member(s["user_id"])
+        if role is None or target is None or role.id not in given_ids:
+            continue
+        if role not in target.roles:
+            try:
+                await target.add_roles(role, reason="إرجاع الرول المشترك بعد ما رجع تاق صاحبه")
+            except discord.HTTPException:
+                continue
+        await shares.update_one(
+            {"guild_id": guild.id, "role_id": role.id, "user_id": target.id},
+            {"$set": {"owner_id": member.id}},
+            upsert=True,
+        )
+        shared_names.append(target.mention)
+
+    await send_tag_log(guild, member, "إرجاع رولات بعد التاق", "تم إرجاع الرولات", roles=given, shared=shared_names)
+
+
+async def tag_reconcile(guild: discord.Guild, user_id: int):
+    """يفحص عضو واحد من ديسكورد مباشرة ويسحب أو يرجع حسب التاق"""
+    mode = tag_mode()
+    if mode == "off":
+        return
+    lock = tag_locks.setdefault(user_id, asyncio.Lock())
+    async with lock:
+        linked = [d async for d in links.find({"guild_id": guild.id, "user_id": user_id})]
+        pending = await tag_state.find_one({"_id": f"{guild.id}:{user_id}"})
+        if not linked and not pending:
+            return
+        fresh = await fetch_fresh(guild, user_id)
+        if fresh is None:
+            return  # فشل الجلب أو العضو طلع : ما نسوي شيء
+
+        if member_has_tag(fresh):
+            tag_logged.discard(user_id)
+            if pending and mode == "on":
+                await tag_restore(guild, fresh)
+            return
+
+        held = []
+        for d in linked:
+            role = guild.get_role(d["role_id"])
+            if role and role in fresh.roles and role < guild.me.top_role and role not in held:
+                held.append(role)
+        if not held:
+            return
+
+        if mode == "log":
+            if user_id not in tag_logged:
+                tag_logged.add(user_id)
+                await send_tag_log(guild, fresh, "وضع التجربة : كان بينسحب", "ما انسحب شيء لأن TAG_ENFORCE على log",
+                                   roles=held)
+            return
+        await tag_strip(guild, fresh, held)
+
+
+async def tag_gate(member: discord.Member):
+    """يرجع نص المنع إذا العضو ما حاط التاق، أو None إذا مسموح"""
+    if tag_mode() != "on":
+        return None
+    if not await links.find_one({"guild_id": member.guild.id, "user_id": member.id}):
+        return None
+    fresh = await fetch_fresh(member.guild, member.id) or member
+    if not member_has_tag(fresh):
+        return TAG_MSG
+    if await tag_state.find_one({"_id": f"{member.guild.id}:{member.id}"}):
+        async with tag_locks.setdefault(member.id, asyncio.Lock()):
+            await tag_restore(member.guild, fresh)
+        return "تم إرجاع رولاتك الخاصة، اكتب تعديل مرة ثانية"
+    return None
+
+
+@bot.event
+async def on_member_update(before: discord.Member, after: discord.Member):
+    if tag_mode() == "off":
+        return
+    await tag_reconcile(after.guild, after.id)
+
+
+async def tag_sweep():
+    for guild in bot.guilds:
+        ids = set(await links.distinct("user_id", {"guild_id": guild.id}))
+        ids |= set(await tag_state.distinct("user_id", {"guild_id": guild.id}))
+        for uid in ids:
+            await tag_reconcile(guild, uid)
+            await asyncio.sleep(0.4)  # عشان ما نضغط على ديسكورد
+
+
+async def tag_sweep_loop():
+    await bot.wait_until_ready()
+    await asyncio.sleep(20)
+    while not bot.is_closed():
+        if tag_mode() != "off":
+            try:
+                await tag_sweep()
+            except Exception as e:
+                print(f"فشل فحص التاق : {e}")
+        await asyncio.sleep(TAG_SWEEP_MINUTES * 60)
 
 
 async def fetch_twemoji(char: str):
@@ -987,6 +1214,8 @@ async def start_web():
 async def setup_hook():
     await start_web()
     await bot.tree.sync()
+    bot.tag_task = asyncio.create_task(tag_sweep_loop())  # فحص تاق السيرفر الدوري
+    print(f"وضع التاق : {tag_mode()}")
 
 
 @bot.event
