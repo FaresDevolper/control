@@ -408,11 +408,12 @@ class NameModal(discord.ui.Modal, title="تغيير اسم الرول"):
         if on_cooldown(interaction.user.id):
             return await interaction.response.send_message("هدّي شوي وجرب مرة ثانية", ephemeral=True)
         before = self.role.name
+        await interaction.response.defer()  # رد فوري عشان ما تنتهي مهلة الـ 3 ثواني
         new_role, err = await safe_edit(self.role, interaction.user, name=name)
         if err:
-            return await interaction.response.send_message(err, ephemeral=True)
+            return await interaction.followup.send(err, ephemeral=True)
         payload = await self.panel.render(interaction.user, new_role)
-        await interaction.response.edit_message(**payload)
+        await interaction.edit_original_response(**payload)
         await send_log(interaction.guild, interaction.user, new_role, "الاسم", before, name)
 
 
@@ -449,11 +450,12 @@ async def apply_color(interaction, panel, role, value: int, value2: int | None =
     if can_gradient(interaction.guild):
         # None = يشيل التدرج ويرجع لون واحد
         kwargs["secondary_colour"] = None if value2 is None else discord.Colour(value2)
+    await interaction.response.defer()
     new_role, err = await safe_edit(role, interaction.user, **kwargs)
     if err:
-        return await interaction.response.send_message(err, ephemeral=True)
+        return await interaction.followup.send(err, ephemeral=True)
     payload = await panel.render(interaction.user, new_role)
-    await interaction.response.edit_message(**payload)
+    await interaction.edit_original_response(**payload)
     after = f"#{value:06X}" + ("" if value2 is None else f" + #{value2:06X}")
     await send_log(interaction.guild, interaction.user, new_role, "اللون", before, after)
 
@@ -479,8 +481,9 @@ class ColorView(Screen):
     async def on_select(self, interaction: discord.Interaction):
         value = interaction.data["values"][0]
         if value == "back":
+            await interaction.response.defer()
             payload = await self.panel.render(interaction.user)
-            return await interaction.response.edit_message(**payload)
+            return await interaction.edit_original_response(**payload)
         if value == "hex":
             return await interaction.response.send_modal(HexModal(self.panel, self.role))
         await apply_color(interaction, self.panel, self.role, int(value, 16))
@@ -509,12 +512,14 @@ class WithdrawView(Screen):
     async def on_select(self, interaction: discord.Interaction):
         value = interaction.data["values"][0]
         if value == "back":
+            await interaction.response.defer()
             payload = await self.panel.render(interaction.user)
-            return await interaction.response.edit_message(**payload)
+            return await interaction.edit_original_response(**payload)
 
         if on_cooldown(interaction.user.id):
             return await interaction.response.send_message("هدّي شوي وجرب مرة ثانية", ephemeral=True)
 
+        await interaction.response.defer()
         role = self.role
         target = interaction.guild.get_member(int(value))
         owned = await shares.find_one({"guild_id": interaction.guild.id, "role_id": role.id, "user_id": int(value)})
@@ -538,7 +543,7 @@ class WithdrawView(Screen):
                 note = f"✅ تم سحب الرول {role.mention} من {target.mention}"
 
         payload = await self.panel.render(interaction.user, note=note)
-        await interaction.response.edit_message(**payload)
+        await interaction.edit_original_response(**payload)
 
 
 class PanelView(Screen):
@@ -622,8 +627,9 @@ class PanelView(Screen):
 
     async def on_pick(self, interaction: discord.Interaction):
         self.selected_id = int(interaction.data["values"][0])
+        await interaction.response.defer()
         payload = await self.render(interaction.user)
-        await interaction.response.edit_message(**payload)
+        await interaction.edit_original_response(**payload)
 
     async def on_main(self, interaction: discord.Interaction):
         choice = interaction.data["values"][0]
@@ -662,11 +668,12 @@ class PanelView(Screen):
                 kwargs["secondary_colour"] = None
             if can_icons(interaction.guild):
                 kwargs["display_icon"] = None
+            await interaction.response.defer()
             new_role, err = await safe_edit(role, interaction.user, **kwargs)
             if err:
-                return await interaction.response.send_message(err, ephemeral=True)
+                return await interaction.followup.send(err, ephemeral=True)
             payload = await self.render(interaction.user, new_role)
-            await interaction.response.edit_message(**payload)
+            await interaction.edit_original_response(**payload)
             return await send_log(interaction.guild, interaction.user, new_role,
                                   "إعادة ضبط (اللون والأيقونة)", before, "افتراضي")
 
