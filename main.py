@@ -18,7 +18,7 @@ MONGO_URI = os.getenv("MONGO_URI")
 
 
 def env_int(name: str) -> int:
-    """يقرأ رقم من المتغيرات، ويرجع 0 إذا كان فاضي أو غلط."""
+    """يقرأ رقم من المتغيرات، ويرجع 0 إذا كان فاضي أو غلط"""
     raw = (os.getenv(name) or "").strip()
     return int(raw) if raw.isdigit() else 0
 
@@ -51,7 +51,9 @@ intents.message_content = True
 bot = commands.Bot(command_prefix="\u200b!", intents=intents, help_command=None)
 
 mongo = AsyncIOMotorClient(MONGO_URI)
-links = mongo["rav_roles"]["links"]  # _id = "guild:user" -> {guild_id, user_id, role_id}
+links = mongo["rav_roles"]["links"]
+shares = mongo["rav_roles"]["shares"]  # {guild_id, role_id, owner_id, user_id}
+MAX_SHARES = 2  # _id = "guild:user" -> {guild_id, user_id, role_id}
 
 cooldowns: dict[int, float] = {}
 
@@ -72,23 +74,23 @@ def can_icons(guild: discord.Guild) -> bool:
 
 
 def check_role(guild: discord.Guild, role: discord.Role):
-    """يرجع نص الخطأ، أو None إذا الرول سليم."""
+    """يرجع نص الخطأ، أو None إذا الرول سليم"""
     if role.is_default() or role.managed:
-        return "هذا الرول ما ينفع يتعدل (رول أساسي أو تابع لبوت) ."
+        return "هذا الرول ما ينفع يتعدل (رول أساسي أو تابع لبوت)"
     if role >= guild.me.top_role:
-        return "رول البوت لازم يكون **فوق** هذا الرول."
+        return "رول البوت لازم يكون **فوق** هذا الرول"
     if role.permissions.value & DANGEROUS.value:
-        return "هذا الرول فيه صلاحيات إدارية، ما أقدر أسمح بتعديله."
+        return "هذا الرول فيه صلاحيات إدارية، ما أقدر أسمح بتعديله"
     if ZONE_TOP_ROLE_ID and ZONE_BOTTOM_ROLE_ID:
         top = guild.get_role(ZONE_TOP_ROLE_ID)
         bottom = guild.get_role(ZONE_BOTTOM_ROLE_ID)
         if top and bottom and not (bottom.position < role.position < top.position):
-            return "هذا الرول خارج منطقة الرولات الخاصة."
+            return "هذا الرول خارج منطقة الرولات الخاصة"
     return None
 
 
 async def get_user_roles(member: discord.Member):
-    """يرجع (قائمة الرولات المربوطة الصالحة، رسالة خطأ)."""
+    """يرجع (قائمة الرولات المربوطة الصالحة، رسالة خطأ)"""
     seen, roles = set(), []
     total = 0
     async for d in links.find({"guild_id": member.guild.id, "user_id": member.id}):
@@ -102,8 +104,8 @@ async def get_user_roles(member: discord.Member):
             roles.append(role)
     if not roles:
         if total == 0:
-            return [], "ما عندك رول خاص مربوط . اشتر رول بـ **50 نقطة** وكلم الإدارة عبر التكت."
-        return [], "رولاتك الخاصة مو موجودة عندك حالياً أو غير مسموح بتعديلها . كلم الإدارة عبر التكت."
+            return [], "ما عندك رول خاص مربوط اشتر رول بـ **50 نقطة** وكلم الإدارة"
+        return [], "رولاتك الخاصة مو موجودة عندك حالياً أو غير مسموح بتعديلها كلم الإدارة"
     roles.sort(key=lambda r: -r.position)
     return roles, None
 
@@ -111,15 +113,15 @@ async def get_user_roles(member: discord.Member):
 def validate_name(name: str):
     name = name.strip()
     if not name:
-        return None, "الاسم فاضي."
+        return None, "الاسم فاضي"
     if len(name) > MAX_NAME_LEN:
-        return None, f"الاسم طويل، الحد الأقصى {MAX_NAME_LEN} حرف."
+        return None, f"الاسم طويل، الحد الأقصى {MAX_NAME_LEN} حرف"
     if re.search(r"[@<>]|https?://|discord\.gg", name, re.I):
-        return None, "الاسم فيه رموز أو روابط ممنوعة."
+        return None, "الاسم فيه رموز أو روابط ممنوعة"
     low = name.lower()
     for w in BANNED_WORDS:
         if w in low:
-            return None, "الاسم يحتوي كلمة ممنوعة."
+            return None, "الاسم يحتوي كلمة ممنوعة"
     return name, None
 
 
@@ -147,7 +149,7 @@ async def safe_edit(role: discord.Role, member: discord.Member, **kwargs):
         new_role = await role.edit(reason=f"تعديل رول خاص بواسطة {member} ({member.id})", **kwargs)
         return new_role, None
     except discord.Forbidden:
-        return None, "ما عندي صلاحية أعدل هذا الرول."
+        return None, "ما عندي صلاحية أعدل هذا الرول"
     except discord.HTTPException as e:
         return None, f"ديسكورد رفض التعديل: {e.text or e.status}"
 
@@ -169,10 +171,38 @@ async def send_log(guild, member, role, what, before, after):
         pass
 
 
+async def shares_for(guild: discord.Guild, role: discord.Role):
+    """الأعضاء اللي انعطوا الرول فعلياً (ينظف المشاركات القديمة تلقائياً)"""
+    out = []
+    async for d in shares.find({"guild_id": guild.id, "role_id": role.id}):
+        m = guild.get_member(d["user_id"])
+        if m and role in m.roles:
+            out.append(m)
+        else:
+            await shares.delete_one({"_id": d["_id"]})
+    return out
+
+
+async def send_share_log(guild, owner, role, target, result):
+    ch = guild.get_channel(LOG_CHANNEL_ID)
+    if not ch:
+        return
+    e = discord.Embed(title="مشاركة رول خاص", color=role.color if role.color.value else BRAND_COLOR,
+                      timestamp=discord.utils.utcnow())
+    e.add_field(name="صاحب الرول", value=f"{owner.mention} (`{owner.id}`)", inline=True)
+    e.add_field(name="الرول", value=role.mention, inline=True)
+    e.add_field(name="الشخص", value=f"{target.mention} (`{target.id}`)" if target else "غير محدد", inline=True)
+    e.add_field(name="النتيجة", value=result, inline=False)
+    try:
+        await ch.send(embed=e)
+    except discord.HTTPException:
+        pass
+
+
 def panel_embed(role: discord.Role, total: int = 1) -> discord.Embed:
-    desc = " عدّل رولك بنفسك من القائمة تحت ، والمعاينة تتحدث مباشرة على الرسالة يكنق."
+    desc = "عدّل رولك بنفسك من القائمة تحت، والمعاينة تتحدث مباشرة"
     if total > 1:
-        desc += f"\nعندك **{total}** رولات خاصة ، اختر الرول من القائمة الأولى."
+        desc += f"\nعندك **{total}** رولات خاصة، اختر الرول من القائمة الأولى"
     e = discord.Embed(
         title="لوحة تحكم رولك الخاص",
         description=desc,
@@ -184,7 +214,7 @@ def panel_embed(role: discord.Role, total: int = 1) -> discord.Embed:
     if role.icon:
         e.set_thumbnail(url=role.icon.url)
     if not can_icons(role.guild):
-        e.set_footer(text="الأيقونات غير متاحة حالياً في السيرفر.")
+        e.set_footer(text="الأيقونات غير متاحة حالياً في السيرفر")
     return e
 
 
@@ -205,7 +235,7 @@ class NameModal(discord.ui.Modal, title="تغيير اسم الرول"):
         if err:
             return await interaction.response.send_message(err, ephemeral=True)
         if on_cooldown(interaction.user.id):
-            return await interaction.response.send_message("هدّي شوي وجرب مرة ثانية.", ephemeral=True)
+            return await interaction.response.send_message("هدّي شوي وجرب مرة ثانية", ephemeral=True)
         before = self.role.name
         new_role, err = await safe_edit(self.role, interaction.user, name=name)
         if err:
@@ -232,7 +262,7 @@ class HexModal(discord.ui.Modal, title="لون مخصص (HEX)"):
 
 async def apply_color(interaction, panel, role, value: int):
     if on_cooldown(interaction.user.id):
-        return await interaction.response.send_message("هدّي شوي وجرب مرة ثانية.", ephemeral=True)
+        return await interaction.response.send_message("هدّي شوي وجرب مرة ثانية", ephemeral=True)
     before = f"#{role.color.value:06X}" if role.color.value else "افتراضي"
     new_role, err = await safe_edit(role, interaction.user, colour=discord.Colour(value))
     if err:
@@ -250,13 +280,13 @@ class ColorView(discord.ui.View):
         options = [discord.SelectOption(label=n, value=h, description=f"#{h}") for n, h in PRESET_COLORS]
         options.append(discord.SelectOption(label="كود HEX مخصص", value="hex", description="اكتب كود لونك بنفسك"))
         options.append(discord.SelectOption(label="رجوع", value="back", description="الرجوع للوحة الرئيسية"))
-        sel = discord.ui.Select(placeholder="اختر اللون المناسب لك.", options=options)
+        sel = discord.ui.Select(placeholder="اختر اللون المناسب لك", options=options)
         sel.callback = self.on_select
         self.add_item(sel)
 
     async def interaction_check(self, interaction):
         if interaction.user.id != self.panel.owner_id:
-            await interaction.response.send_message("هذي اللوحة مو لك.", ephemeral=True)
+            await interaction.response.send_message("هذي اللوحة مو لك", ephemeral=True)
             return False
         return True
 
@@ -268,6 +298,63 @@ class ColorView(discord.ui.View):
         if value == "hex":
             return await interaction.response.send_modal(HexModal(self.panel, self.role))
         await apply_color(interaction, self.panel, self.role, int(value, 16))
+
+
+class WithdrawView(discord.ui.View):
+    def __init__(self, panel, role, members: list):
+        super().__init__(timeout=300)
+        self.panel = panel
+        self.role = role
+        options = [
+            discord.SelectOption(label=m.display_name[:100], value=str(m.id), description=f"@{m.name}"[:100])
+            for m in members[:24]
+        ]
+        options.append(discord.SelectOption(label="رجوع", value="back", description="الرجوع للوحة الرئيسية"))
+        sel = discord.ui.Select(placeholder="اختر الشخص اللي تبي تسحب منه الرول", options=options)
+        sel.callback = self.on_select
+        self.add_item(sel)
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.panel.owner_id:
+            await interaction.response.send_message("هذي اللوحة مو لك", ephemeral=True)
+            return False
+        return True
+
+    async def on_select(self, interaction: discord.Interaction):
+        value = interaction.data["values"][0]
+        if value == "back":
+            embed, view = await self.panel.render(interaction.user)
+            return await interaction.response.edit_message(embed=embed, view=view)
+
+        if on_cooldown(interaction.user.id):
+            return await interaction.response.send_message("هدّي شوي وجرب مرة ثانية", ephemeral=True)
+
+        role = self.role
+        target = interaction.guild.get_member(int(value))
+        owned = await shares.find_one({"guild_id": interaction.guild.id, "role_id": role.id, "user_id": int(value)})
+        if not owned:
+            note = "هذا الشخص مو من اللي أعطيته الرول"
+        elif target is None or role not in target.roles:
+            await shares.delete_many({"guild_id": interaction.guild.id, "role_id": role.id, "user_id": int(value)})
+            note = "هذا الشخص ما عنده الرول أصلاً"
+        else:
+            try:
+                await target.remove_roles(role, reason=f"سحب رول خاص بواسطة {interaction.user} ({interaction.user.id})")
+            except discord.HTTPException:
+                await send_share_log(interaction.guild, interaction.user, role, target,
+                                     "فشل السحب (صلاحيات أو ترتيب)")
+                note = "ما قدرت أسحب الرول، كلم الإدارة"
+            else:
+                await shares.delete_many({"guild_id": interaction.guild.id, "role_id": role.id, "user_id": target.id})
+                left = len(await shares_for(interaction.guild, role))
+                await send_share_log(interaction.guild, interaction.user, role, target,
+                                     f"تم السحب ({left}/{MAX_SHARES} متبقي)")
+                note = f"✅ تم سحب الرول {role.mention} من {target.mention}"
+
+        embed, view = await self.panel.render(interaction.user)
+        if view is not None:
+            embed.description = note
+        await interaction.response.edit_message(embed=embed, view=view)
 
 
 class PanelView(discord.ui.View):
@@ -286,7 +373,7 @@ class PanelView(discord.ui.View):
                 discord.SelectOption(label=r.name[:100], value=str(r.id), default=(r.id == self.selected_id))
                 for r in roles[:25]
             ]
-            pick = discord.ui.Select(placeholder="اختر الرول الذي تريد تعديله.", options=opts, row=0)
+            pick = discord.ui.Select(placeholder="اختر الرول الذي تريد تعديله", options=opts, row=0)
             pick.callback = self.on_pick
             self.add_item(pick)
 
@@ -297,15 +384,19 @@ class PanelView(discord.ui.View):
         if can_icons(self.guild):
             options.append(discord.SelectOption(label="تغيير الأيقونة", value="icon",
                                                 description="صورة أو إيموجي بجانب اسم الرول"))
+        options.append(discord.SelectOption(label="مشاركة الرول", value="share",
+                                            description=f"اعطِ رولك لشخصين كحد أقصى"))
+        options.append(discord.SelectOption(label="سحب الرول", value="withdraw",
+                                            description="اسحب رولك من شخص أعطيته إياه"))
         options.append(discord.SelectOption(label="إعادة ضبط", value="reset",
                                             description="يرجع اللون الافتراضي ويشيل الأيقونة"))
         options.append(discord.SelectOption(label="إغلاق", value="close", description="إغلاق اللوحة"))
-        main = discord.ui.Select(placeholder="اختر ما تريد تعديله.", options=options, row=1)
+        main = discord.ui.Select(placeholder="اختر ما تريد تعديله", options=options, row=1)
         main.callback = self.on_main
         self.add_item(main)
 
     async def render(self, member: discord.Member, updated: discord.Role | None = None):
-        """يحدّث القائمة ويرجع (الإيمبد، الواجهة)."""
+        """يحدّث القائمة ويرجع (الإيمبد، الواجهة)"""
         roles, err = await get_user_roles(member)
         if updated:
             roles = [updated if r.id == updated.id else r for r in roles]
@@ -318,7 +409,7 @@ class PanelView(discord.ui.View):
 
     async def interaction_check(self, interaction: discord.Interaction):
         if interaction.user.id != self.owner_id:
-            await interaction.response.send_message("هذي اللوحة مو لك ياحشري ، اكتب `تعديل` عشان تفتح لوحتك.", ephemeral=True)
+            await interaction.response.send_message("هذي اللوحة مو لك، اكتب `تعديل` عشان تفتح لوحتك", ephemeral=True)
             return False
         return True
 
@@ -345,7 +436,7 @@ class PanelView(discord.ui.View):
                 except discord.HTTPException:
                     pass
             else:
-                await interaction.response.edit_message(content="تم إغلاق اللوحة.", embed=None, view=None)
+                await interaction.response.edit_message(content="تم إغلاق اللوحة", embed=None, view=None)
             return self.stop()
 
         roles, err = await get_user_roles(interaction.user)
@@ -362,7 +453,7 @@ class PanelView(discord.ui.View):
 
         if choice == "reset":
             if on_cooldown(interaction.user.id):
-                return await interaction.response.send_message("هدّي شوي وجرب مرة ثانية.", ephemeral=True)
+                return await interaction.response.send_message("هدّي شوي وجرب مرة ثانية", ephemeral=True)
             before = (f"#{role.color.value:06X}" if role.color.value else "افتراضي") + " + " + role_icon_text(role)
             kwargs = {"colour": discord.Colour.default()}
             if can_icons(interaction.guild):
@@ -375,11 +466,90 @@ class PanelView(discord.ui.View):
             return await send_log(interaction.guild, interaction.user, new_role,
                                   "إعادة ضبط (اللون والأيقونة)", before, "افتراضي")
 
+        if choice == "withdraw":
+            members = await shares_for(interaction.guild, role)
+            if not members:
+                return await interaction.response.send_message("ما أعطيت الرول لأحد", ephemeral=True)
+            e = discord.Embed(
+                title="سحب الرول",
+                description=f"هذي الأشخاص اللي أعطيتهم الرول {role.mention}\n"
+                            + "\n".join(f"{m.mention}" for m in members)
+                            + "\n\nاختر من القائمة الشخص اللي تبي تسحب منه الرول",
+                color=BRAND_COLOR,
+            )
+            return await interaction.response.edit_message(embed=e, view=WithdrawView(self, role, members))
+
+        if choice == "share":
+            current = await shares_for(interaction.guild, role)
+            if len(current) >= MAX_SHARES:
+                await send_share_log(interaction.guild, interaction.user, role, None,
+                                     f"رفض: الرول مع {len(current)} أشخاص (الحد {MAX_SHARES})")
+                return await interaction.response.send_message(
+                    "رولك مع شخصين ، ما يمديك تزيد تواصل مع إدارة السيرفر", ephemeral=True)
+
+            prompt = discord.Embed(
+                title="مشاركة الرول",
+                description=f"ارسل الحين في هذا الروم **منشن** الشخص اللي تبي تعطيه الرول {role.mention}\n"
+                            f"المتبقي لك: **{MAX_SHARES - len(current)}** من {MAX_SHARES}\n"
+                            "عندك **60 ثانية**",
+                color=BRAND_COLOR,
+            )
+            await interaction.response.edit_message(embed=prompt, view=None)
+
+            def check(m: discord.Message):
+                return m.author.id == interaction.user.id and m.channel.id == interaction.channel_id
+
+            try:
+                msg = await bot.wait_for("message", check=check, timeout=60)
+            except asyncio.TimeoutError:
+                embed, view = await self.render(interaction.user)
+                return await interaction.edit_original_response(embed=embed, view=view)
+
+            target = msg.mentions[0] if msg.mentions else None
+            try:
+                await msg.delete()
+            except discord.HTTPException:
+                pass
+
+            note = None
+            if target is None:
+                note = "ما لقيت منشن في رسالتك ، جرب من جديد"
+            elif target.bot:
+                note = "ما تقدر تعطي الرول لبوت"
+            elif target.id == interaction.user.id:
+                note = "الرول رولك أصلاً"
+            elif role in target.roles:
+                note = f"{target.mention} عنده الرول من قبل"
+            else:
+                current = await shares_for(interaction.guild, role)
+                if len(current) >= MAX_SHARES:
+                    await send_share_log(interaction.guild, interaction.user, role, target,
+                                         f"رفض: الرول مع {len(current)} أشخاص (الحد {MAX_SHARES})")
+                    note = "رولك مع شخصين، ما يمديك تزيد تواصل مع إدارة السيرفر"
+                else:
+                    try:
+                        await target.add_roles(role, reason=f"مشاركة رول خاص من {interaction.user} ({interaction.user.id})")
+                    except discord.HTTPException:
+                        await send_share_log(interaction.guild, interaction.user, role, target,
+                                             "فشل: ما قدرت أعطي الرول (صلاحيات أو ترتيب)")
+                        note = "ما قدرت أعطي الرول، كلم الإدارة"
+                    else:
+                        await shares.insert_one({"guild_id": interaction.guild.id, "role_id": role.id,
+                                                 "owner_id": interaction.user.id, "user_id": target.id})
+                        await send_share_log(interaction.guild, interaction.user, role, target,
+                                             f"تم الإعطاء ({len(current) + 1}/{MAX_SHARES})")
+                        note = f"✅ تم إعطاء {target.mention} الرول {role.mention} ({len(current) + 1}/{MAX_SHARES})"
+
+            embed, view = await self.render(interaction.user)
+            if view is not None:
+                embed.description = note
+            return await interaction.edit_original_response(embed=embed, view=view)
+
         if choice == "icon":
             prompt = discord.Embed(
                 title="أيقونة الرول",
-                description=f"ارسل الحين في هذا الروم **صورة** (PNG/JPG أقل من 256KB) أو **إيموجي** للرول {role.mention}.\n"
-                            "عندك **60 ثانية**، وبحذف رسالتك بعد التطبيق.",
+                description=f"ارسل الحين في هذا الروم **صورة** (PNG/JPG أقل من 256KB) أو **إيموجي** للرول {role.mention}\n"
+                            "عندك **60 ثانية**، وبحذف رسالتك بعد التطبيق",
                 color=BRAND_COLOR,
             )
             await interaction.response.edit_message(embed=prompt, view=None)
@@ -400,7 +570,7 @@ class PanelView(discord.ui.View):
                 pass
 
             if not err and on_cooldown(interaction.user.id):
-                err = "هدّي شوي وجرب مرة ثانية."
+                err = "هدّي شوي وجرب مرة ثانية"
             new_role, before = None, role_icon_text(role)
             if not err:
                 new_role, err = await safe_edit(role, interaction.user, display_icon=icon)
@@ -413,13 +583,13 @@ class PanelView(discord.ui.View):
 
 
 async def extract_icon(msg: discord.Message):
-    """يرجع (bytes أو str، خطأ)."""
+    """يرجع (bytes أو str، خطأ)"""
     if msg.attachments:
         att = msg.attachments[0]
         if att.content_type not in ("image/png", "image/jpeg"):
-            return None, "الصيغة لازم تكون PNG أو JPG."
+            return None, "الصيغة لازم تكون PNG أو JPG"
         if att.size > 256 * 1024:
-            return None, "حجم الصورة أكبر من 256KB."
+            return None, "حجم الصورة أكبر من 256KB"
         return await att.read(), None
 
     text = msg.content.strip()
@@ -429,12 +599,12 @@ async def extract_icon(msg: discord.Message):
         async with aiohttp.ClientSession() as s:
             async with s.get(url) as r:
                 if r.status != 200:
-                    return None, "ما قدرت أجيب صورة الإيموجي."
+                    return None, "ما قدرت أجيب صورة الإيموجي"
                 return await r.read(), None
 
     if text and len(text) <= 8 and " " not in text and not any(c.isalnum() for c in text):
         return text, None
-    return None, "ما فهمت الرسالة ، ارسل صورة أو إيموجي واحد فقط."
+    return None, "ما فهمت الرسالة، ارسل صورة أو إيموجي واحد فقط"
 
 
 # ══════════════════════════════════════════════
@@ -507,12 +677,12 @@ async def on_message(message: discord.Message):
         if err:
             return await message.reply(err, mention_author=False)
         if role not in member.roles:
-            return await message.reply("العضو ما عنده هذا الرول.", mention_author=False)
+            return await message.reply("العضو ما عنده هذا الرول", mention_author=False)
         taken = await links.find_one({"guild_id": message.guild.id, "role_id": role.id})
         if taken and taken["user_id"] != member.id:
-            return await message.reply(f"هذا الرول مربوط بعضو ثاني (<@{taken['user_id']}>).", mention_author=False)
+            return await message.reply(f"هذا الرول مربوط بعضو ثاني (<@{taken['user_id']}>)", mention_author=False)
         if taken:
-            return await message.reply("هذا الرول مربوط بالعضو من قبل.", mention_author=False)
+            return await message.reply("هذا الرول مربوط بالعضو من قبل", mention_author=False)
         await links.update_one(
             {"guild_id": message.guild.id, "role_id": role.id},
             {"$set": {"user_id": member.id}},
@@ -533,7 +703,7 @@ async def on_message(message: discord.Message):
         if message.role_mentions:
             flt["role_id"] = message.role_mentions[0].id
         res = await links.delete_many(flt)
-        txt = f"تم فك الربط ({res.deleted_count})." if res.deleted_count else "ما فيه ربط مطابق."
+        txt = f"تم فك الربط ({res.deleted_count})" if res.deleted_count else "ما فيه ربط مطابق"
         return await message.reply(txt, mention_author=False)
 
     if content == "قائمة الرولات":
@@ -541,7 +711,7 @@ async def on_message(message: discord.Message):
         async for d in links.find({"guild_id": message.guild.id}):
             lines.append(f"<@{d['user_id']}> ← <@&{d['role_id']}>")
         if not lines:
-            return await message.reply("ما فيه أي رول مربوط للحين.", mention_author=False)
+            return await message.reply("ما فيه أي رول مربوط للحين", mention_author=False)
         chunk, chunks = "", []
         for ln in lines:
             if len(chunk) + len(ln) > 3800:
@@ -559,7 +729,7 @@ async def on_message(message: discord.Message):
         top = message.guild.get_role(ZONE_TOP_ROLE_ID)
         bottom = message.guild.get_role(ZONE_BOTTOM_ROLE_ID)
         if not top or not bottom:
-            return await message.reply("حدد `ZONE_TOP_ROLE_ID` و `ZONE_BOTTOM_ROLE_ID` أول.", mention_author=False)
+            return await message.reply("حدد `ZONE_TOP_ROLE_ID` و `ZONE_BOTTOM_ROLE_ID` أول", mention_author=False)
         linked_roles = {d["role_id"] async for d in links.find({"guild_id": message.guild.id})}
         added, multi, skipped = 0, [], 0
         for role in message.guild.roles:
