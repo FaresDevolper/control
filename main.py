@@ -273,6 +273,13 @@ async def send_share_log(guild, owner, role, target, result):
 #  لما يرجع التاق : ترجع له تلقائياً
 # ══════════════════════════════════════════════
 TAG_MSG = "حط تاق السيرفر للتحكم برولك الخاص"
+TAG_DM = (
+    "مرحبا\n"
+    "نود ابلاغك بأن تم سحب جميع رولاتك الخاصه بسبب ازالة تاق السيرفر من حسابك\n"
+    "من ضمن شروط الرول الخاص في راف وضع التاق\n"
+    "في حال تم وضع التاق في حسابك مره اخرى سيتم ارجاع جميع رولاتك الخاصه بشكل تلقائي\n"
+    "**by Rav**"
+)  # الرسالة الخاصة اللي توصل العضو بعد سحب رولاته
 tag_locks: dict[int, asyncio.Lock] = {}
 tag_logged: set[int] = set()  # أعضاء سُجّل لهم تنبيه في وضع log (عشان ما يتكرر)
 
@@ -341,6 +348,13 @@ async def tag_strip(guild: discord.Guild, member: discord.Member, held: list):
     except discord.HTTPException:
         problems.append("فشل سحب الرولات من صاحبها")
 
+    dm_failed = False
+    if not problems:  # انسحبت الرولات من صاحبها : نرسل له الرسالة الخاصة
+        try:
+            await member.send(TAG_DM)
+        except discord.HTTPException:
+            dm_failed = True  # الخاص مقفل
+
     shared_names = []
     for d in shared_docs:
         role, target = guild.get_role(d["role_id"]), guild.get_member(d["user_id"])
@@ -354,6 +368,8 @@ async def tag_strip(guild: discord.Guild, member: discord.Member, held: list):
     if not problems:
         await shares.delete_many({"guild_id": guild.id, "role_id": {"$in": held_ids}})
     result = "تم سحب الرولات" if not problems else "تم السحب جزئياً : " + " | ".join(problems)
+    if dm_failed:
+        result += " | ما قدرت أرسل له رسالة خاصة"
     await send_tag_log(guild, member, "سحب رولات بسبب التاق", result, roles=held, shared=shared_names)
 
 
