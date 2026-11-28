@@ -1197,14 +1197,18 @@ async def handle_create_role(message: discord.Message, content: str):
         return await say("ما قدرت أنشئ الرول، كلم الإدارة")
 
     try:
-        await asyncio.sleep(2)
-        bottom = guild.get_role(ZONE_BOTTOM_ROLE_ID) or bottom
-        role = await role.edit(position=bottom.position + 1, reason="نقل الرول الخاص لمنطقة الرولات الخاصة")
-        await asyncio.sleep(2)
-        role = guild.get_role(role.id) or role
-        problem = check_role(guild, role)
-        if problem:
-            raise ValueError(problem)
+        # ننقل هذا الرول فقط (بدون الاعتماد على الترتيب المحفوظ في الذاكرة)
+        fresh = {r.id: r for r in await guild.fetch_roles()}
+        await guild.edit_role_positions(
+            positions={fresh[role.id]: fresh[ZONE_BOTTOM_ROLE_ID].position + 1},
+            reason="نقل الرول الخاص لمنطقة الرولات الخاصة",
+        )
+        # نتأكد من ديسكورد مباشرة إن الرول صار داخل المنطقة
+        fresh = {r.id: r for r in await guild.fetch_roles()}
+        role = fresh[role.id]
+        low, high = fresh[ZONE_BOTTOM_ROLE_ID], fresh[ZONE_TOP_ROLE_ID]
+        if not low < role < high:
+            raise ValueError(f"هذا الرول خارج منطقة الرولات الخاصة (البداية {low.position} | الرول {role.position} | النهاية {high.position})")
         await member.add_roles(role, reason=f"رول خاص من {author} ({author.id})")
     except (discord.HTTPException, ValueError) as e:
         try:
