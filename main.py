@@ -261,6 +261,11 @@ async def shares_for(guild: discord.Guild, role: discord.Role):
     return out
 
 
+def holders_for(role: discord.Role, owner_id: int) -> list:
+    """كل اللي عندهم الرول فعلياً غير صاحبه (بدون البوتات)، حتى القدامى قبل النظام"""
+    return [m for m in role.members if not m.bot and m.id != owner_id]
+
+
 async def send_share_log(guild, owner, role, target, result):
     ch = guild.get_channel(LOG_CHANNEL_ID)
     if not ch:
@@ -776,9 +781,9 @@ class WithdrawView(Screen):
         await interaction.response.defer()
         role = self.role
         target = interaction.guild.get_member(int(value))
-        owned = await shares.find_one({"guild_id": interaction.guild.id, "role_id": role.id, "user_id": int(value)})
-        if not owned:
-            note = "هذا الشخص مو من اللي أعطيته الرول"
+        owned = await links.find_one({"guild_id": interaction.guild.id, "role_id": role.id, "user_id": interaction.user.id})
+        if not owned or int(value) == interaction.user.id:
+            note = "ما تقدر تسحب هذا الرول"
         elif target is None or role not in target.roles:
             await shares.delete_many({"guild_id": interaction.guild.id, "role_id": role.id, "user_id": int(value)})
             note = "هذا الشخص ما عنده الرول أصلاً"
@@ -791,9 +796,9 @@ class WithdrawView(Screen):
                 note = "ما قدرت أسحب الرول، كلم الإدارة"
             else:
                 await shares.delete_many({"guild_id": interaction.guild.id, "role_id": role.id, "user_id": target.id})
-                left = len(await shares_for(interaction.guild, role))
+                left = len([m for m in holders_for(role, interaction.user.id) if m.id != target.id])
                 await send_share_log(interaction.guild, interaction.user, role, target,
-                                     f"تم السحب ({left}/{MAX_SHARES} متبقي)")
+                                     f"تم السحب (باقي مع الرول : {left})")
                 note = f"✅ تم سحب الرول {role.mention} من {target.mention}"
 
         payload = await self.panel.render(interaction.user, note=note)
@@ -932,25 +937,25 @@ class PanelView(Screen):
                                   "إعادة ضبط (اللون والأيقونة)", before, "افتراضي")
 
         if choice == "withdraw":
-            members = await shares_for(interaction.guild, role)
+            members = holders_for(role, interaction.user.id)
             if not members:
-                return await interaction.response.send_message("ما أعطيت الرول لأحد", ephemeral=True)
+                return await interaction.response.send_message("ما أحد عنده الرول غيرك", ephemeral=True)
             e = discord.Embed(
                 title="سحب الرول",
-                description=f"هذي الأشخاص اللي أعطيتهم الرول {role.mention}\n"
-                            + "\n".join(f"{m.mention}" for m in members)
+                description=f"هذي الأشخاص اللي عندهم الرول {role.mention}\n"
+                            + "\n".join(f"{m.mention}" for m in members[:24])
                             + "\n\nاختر من القائمة الشخص اللي تبي تسحب منه الرول",
                 color=BRAND_COLOR,
             )
             return await interaction.response.edit_message(**WithdrawView(self, role, members, e).payload())
 
         if choice == "share":
-            current = await shares_for(interaction.guild, role)
+            current = holders_for(role, interaction.user.id)
             if len(current) >= MAX_SHARES:
                 await send_share_log(interaction.guild, interaction.user, role, None,
                                      f"رفض : الرول مع {len(current)} أشخاص (الحد {MAX_SHARES})")
                 return await interaction.response.send_message(
-                    "رولك مع شخصين، ما يمديك تزيد، تواصل مع إدارة السيرفر", ephemeral=True)
+                    "رولك مع شخصين، سو سحب رول من شخص عشان تقدر تعطي شخص آخر", ephemeral=True)
 
             prompt = discord.Embed(
                 title="مشاركة الرول",
@@ -986,11 +991,11 @@ class PanelView(Screen):
             elif role in target.roles:
                 note = f"{target.mention} عنده الرول من قبل"
             else:
-                current = await shares_for(interaction.guild, role)
+                current = holders_for(role, interaction.user.id)
                 if len(current) >= MAX_SHARES:
                     await send_share_log(interaction.guild, interaction.user, role, target,
                                          f"رفض : الرول مع {len(current)} أشخاص (الحد {MAX_SHARES})")
-                    note = "رولك مع شخصين، ما يمديك تزيد، تواصل مع إدارة السيرفر"
+                    note = "رولك مع شخصين، سو سحب رول من شخص عشان تقدر تعطي شخص آخر"
                 else:
                     try:
                         await target.add_roles(role, reason=f"مشاركة رول خاص من {interaction.user} ({interaction.user.id})")
@@ -1107,7 +1112,7 @@ async def temp_reply(message: discord.Message, text: str, delay: float = 8):
 
 
 # ══════════════════════════════════════════════
-#  إنشاء الرول الخاص من التكت : رول خاص @عضو الاسم
+#  إنشاء الرول الخاص من التكت : خاص @عضو الاسم
 #  أدمن التكت يكتب الأمر والبوت ينشئ الرول (بدون صلاحيات) ويحطه في المنطقة
 #  ويعطيه للعضو ويربطه فيه
 # ══════════════════════════════════════════════
@@ -1155,10 +1160,10 @@ async def handle_create_role(message: discord.Message, content: str):
     if not is_ticket_channel(message.channel):
         return await say("الأمر يشتغل داخل التكتات فقط")
     if not message.mentions:
-        return await say("الاستخدام : `رول خاص @عضو الاسم`")
+        return await say("الاستخدام : `خاص @عضو الاسم`")
 
     member = message.mentions[0]
-    body = re.sub(r"<@!?\d+>", "", content[len("رول خاص"):])
+    body = re.sub(r"<@!?\d+>", "", content[len("خاص"):])
     name, err = validate_name(" ".join(body.split()))
     if err:
         return await say(err)
@@ -1247,8 +1252,8 @@ async def on_message(message: discord.Message):
             pass
         return
 
-    # ── أمر أدمن التكت : رول خاص @عضو الاسم ──
-    if content.startswith("رول خاص"):
+    # ── أمر أدمن التكت : خاص @عضو الاسم ──
+    if content.split()[:1] == ["خاص"] and (message.mentions or content == "خاص"):
         return await handle_create_role(message, content)
 
     # ── أوامر الإدارة ──
