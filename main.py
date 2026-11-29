@@ -18,12 +18,12 @@ from preview import render_preview
 load_dotenv()
 
 # ══════════════════════════════════════════════
-#  الإعدادات (من Environment Variables)
+#  الإعدادات (من Environment Variables أو ملف داخل الخادم)
 # ══════════════════════════════════════════════
-TOKEN = os.getenv("TOKEN")
+TOKEN = (os.getenv("TOKEN") or "").strip()
 if not TOKEN:
-    TOKEN = "ضع_التوكن_هنا"
-MONGO_URI = os.getenv("MONGO_URI")
+    TOKEN = ""  # اتركه فارغاً في GitHub وضع التوكن الحقيقي في main.py داخل Wispbyte فقط
+MONGO_URI = (os.getenv("MONGO_URI") or "").strip()
 
 
 def env_int(name: str) -> int:
@@ -44,7 +44,6 @@ BRAND_COLOR = 0xA3A1D1
 OWNER_IDS = {912349519990095892}
 
 # نمط اللوحة: v2 = بطاقة حديثة (Components V2)  |  embed = إيمبد (النمط القديم)
-# للتبديل غيّر المتغير PANEL_STYLE في Render (v2 أو embed) واحفظ
 PANEL_STYLE = (os.getenv("PANEL_STYLE") or "v2").strip().lower()
 V2 = (PANEL_STYLE != "embed" and hasattr(discord.ui, "LayoutView")
       and hasattr(discord.ui, "MediaGallery") and hasattr(discord, "MediaGalleryItem"))
@@ -67,7 +66,7 @@ PRESET_COLORS = [
     ("أبيض", "FFFFFF"), ("أسود", "010101"),
 ]
 
-# شرط تاق السيرفر (من Environment Variables)
+# شرط تاق السيرفر
 # TAG_ENFORCE : off = متوقف | log = تسجيل فقط بدون منع أو سحب (للتجربة) | on = تطبيق كامل
 TAG_ENFORCE = (os.getenv("TAG_ENFORCE") or "log").strip().lower()
 TAG_SWEEP_MINUTES = env_int("TAG_SWEEP_MINUTES") or 10   # كل كم دقيقة يفحص البوت التاق
@@ -79,15 +78,15 @@ def env_ids(name: str) -> set:
     return {int(x) for x in (os.getenv(name) or "").replace(" ", "").split(",") if x.isdigit()}
 
 
-# إنشاء الرول الخاص من التكت (من Environment Variables)
+# إنشاء الرول الخاص من التكت
 TICKET_ADMIN_ROLE_IDS = env_ids("TICKET_ADMIN_ROLE_IDS")   # رولات أدمن التكت اللي يقدرون يستخدمون الأمر
 TICKET_CATEGORY_IDS = env_ids("TICKET_CATEGORY_IDS")       # كاتيجوري التكتات (اختياري)
 TICKET_NAME_PREFIXES = [p.strip().lower() for p in (os.getenv("TICKET_NAME_PREFIXES") or "ticket,تكت,تذكرة").split(",") if p.strip()]
 
-# حالة البوت (Watching وغيرها) من Environment Variables
-STATUS_TEXT = (os.getenv("STATUS_TEXT") or "").strip()          # النص (فاضي = بدون حالة)
-STATUS_TYPE = (os.getenv("STATUS_TYPE") or "watching").strip().lower()   # watching / playing / listening / competing / custom
-STATUS_STATE = (os.getenv("STATUS_STATE") or "online").strip().lower()   # online / idle / dnd / invisible
+# حالة البوت
+STATUS_TEXT = (os.getenv("STATUS_TEXT") or "").strip()
+STATUS_TYPE = (os.getenv("STATUS_TYPE") or "watching").strip().lower()
+STATUS_STATE = (os.getenv("STATUS_STATE") or "online").strip().lower()
 
 
 def make_presence():
@@ -116,18 +115,18 @@ intents.message_content = True
 bot = commands.Bot(command_prefix="\u200b!", intents=intents, help_command=None,
                    activity=ACTIVITY, status=PRESENCE)
 
-mongo = AsyncIOMotorClient(MONGO_URI)
-links = mongo["rav_roles"]["links"]
-shares = mongo["rav_roles"]["shares"]  # {guild_id, role_id, owner_id, user_id}
-MAX_SHARES = 2  # _id = "guild:user" -> {guild_id, user_id, role_id}
-tag_state = mongo["rav_roles"]["tag_state"]  # {_id, guild_id, user_id, roles, shared, at} رولات انسحبت بسبب التاق
+mongo = AsyncIOMotorClient(MONGO_URI) if MONGO_URI else None
+links = mongo["rav_roles"]["links"] if mongo else None
+shares = mongo["rav_roles"]["shares"] if mongo else None
+MAX_SHARES = 2
+tag_state = mongo["rav_roles"]["tag_state"] if mongo else None
 
 cooldowns: dict[int, float] = {}
 
 
 def on_cooldown(uid: int, sec: float = 4.0) -> bool:
     if uid in OWNER_IDS:
-        return False  # صاحب البوت بدون كولداون
+        return False
     now = time.monotonic()
     if now - cooldowns.get(uid, 0) < sec:
         return True
@@ -160,9 +159,11 @@ def check_role(guild: discord.Guild, role: discord.Role):
 
 async def get_user_roles(member: discord.Member):
     """يرجع (قائمة الرولات المربوطة الصالحة، رسالة خطأ)"""
-    gate = await tag_gate(member)  # شرط تاق السيرفر
+    gate = await tag_gate(member)
     if gate:
         return [], gate
+    if links is None:
+        return [], "قاعدة البيانات غير متصلة حالياً، كلم الإدارة"
     seen, roles = set(), []
     total = 0
     async for d in links.find({"guild_id": member.guild.id, "user_id": member.id}):
@@ -205,7 +206,6 @@ def validate_name(name: str):
         w = normalize_ar(w)
         if not w:
             continue
-        # الكلمة القصيرة (3 حروف أو أقل) تنمنع فقط لو جات لحالها، عشان ما تمنع أسماء عادية
         if len(w) <= 3:
             if w in tokens:
                 return None, "الاسم يحتوي كلمة ممنوعة"
@@ -219,7 +219,7 @@ def parse_hex(text: str):
     if not m:
         return None
     value = int(m.group(1), 16)
-    return value if value != 0 else 0x010101  # 000000 في ديسكورد = بدون لون
+    return value if value != 0 else 0x010101
 
 
 def can_gradient(guild: discord.Guild) -> bool:
@@ -246,7 +246,7 @@ def role_icon_text(role: discord.Role) -> str:
 
 
 async def safe_edit(role: discord.Role, member: discord.Member, **kwargs):
-    gate = await tag_gate(member)  # شرط تاق السيرفر
+    gate = await tag_gate(member)
     if gate:
         return None, gate
     err = check_role(role.guild, role)
@@ -279,7 +279,8 @@ async def send_log(guild, member, role, what, before, after):
 
 
 async def shares_for(guild: discord.Guild, role: discord.Role):
-    """الأعضاء اللي انعطوا الرول فعلياً (ينظف المشاركات القديمة تلقائياً)"""
+    if shares is None:
+        return []
     out = []
     async for d in shares.find({"guild_id": guild.id, "role_id": role.id}):
         m = guild.get_member(d["user_id"])
@@ -291,7 +292,6 @@ async def shares_for(guild: discord.Guild, role: discord.Role):
 
 
 def holders_for(role: discord.Role, owner_id: int) -> list:
-    """كل اللي عندهم الرول فعلياً غير صاحبه (بدون البوتات)، حتى القدامى قبل النظام"""
     return [m for m in role.members if not m.bot and m.id != owner_id]
 
 
@@ -313,9 +313,6 @@ async def send_share_log(guild, owner, role, target, result):
 
 # ══════════════════════════════════════════════
 #  شرط تاق السيرفر
-#  بدون التاق : ما يقدر يتحكم برولاته الخاصة
-#  لما يشيل التاق : تنسحب رولاته المربوطة (ورولات اللي شاركها معهم)
-#  لما يرجع التاق : ترجع له تلقائياً
 # ══════════════════════════════════════════════
 TAG_MSG = "حط تاق السيرفر للتحكم برولك الخاص"
 TAG_DM = (
@@ -324,20 +321,18 @@ TAG_DM = (
     "من ضمن شروط الرول الخاص في راف وضع التاق\n"
     "في حال تم وضع التاق في حسابك مره اخرى سيتم ارجاع جميع رولاتك الخاصه بشكل تلقائي\n"
     "**by Rav**"
-)  # الرسالة الخاصة اللي توصل العضو بعد سحب رولاته
+)
 tag_locks: dict[int, asyncio.Lock] = {}
-tag_logged: set[int] = set()  # أعضاء سُجّل لهم تنبيه في وضع log (عشان ما يتكرر)
+tag_logged: set[int] = set()
 
 
 def tag_mode() -> str:
-    """off = متوقف | log = تسجيل فقط | on = تطبيق كامل"""
-    if not TAG_SUPPORTED:
+    if not TAG_SUPPORTED or links is None or tag_state is None:
         return "off"
     return TAG_ENFORCE if TAG_ENFORCE in ("off", "log", "on") else "log"
 
 
 def member_has_tag(member) -> bool:
-    """هل العضو معروض عنده تاق هذا السيرفر"""
     pg = getattr(member, "primary_guild", None)
     if pg is None:
         pg = getattr(getattr(member, "_user", None), "primary_guild", None)
@@ -345,7 +340,6 @@ def member_has_tag(member) -> bool:
 
 
 async def fetch_fresh(guild: discord.Guild, user_id: int):
-    """يجيب بيانات العضو من ديسكورد مباشرة (مو من الذاكرة)"""
     try:
         return await guild.fetch_member(user_id)
     except discord.HTTPException:
@@ -370,10 +364,9 @@ async def send_tag_log(guild, member, title, result, roles=None, shared=None):
 
 
 async def tag_strip(guild: discord.Guild, member: discord.Member, held: list):
-    """يسحب الرولات المربوطة من العضو ومن اللي شاركها معهم، ويحفظها عشان ترجع"""
     key = f"{guild.id}:{member.id}"
     held_ids = [r.id for r in held]
-    shared_docs = [d async for d in shares.find({"guild_id": guild.id, "role_id": {"$in": held_ids}})]
+    shared_docs = [d async for d in shares.find({"guild_id": guild.id, "role_id": {"$in": held_ids}})] if shares else []
 
     old = await tag_state.find_one({"_id": key}) or {}
     all_roles = sorted(set(old.get("roles", [])) | set(held_ids))
@@ -394,11 +387,11 @@ async def tag_strip(guild: discord.Guild, member: discord.Member, held: list):
         problems.append("فشل سحب الرولات من صاحبها")
 
     dm_failed = False
-    if not problems:  # انسحبت الرولات من صاحبها : نرسل له الرسالة الخاصة
+    if not problems:
         try:
             await member.send(TAG_DM)
         except discord.HTTPException:
-            dm_failed = True  # الخاص مقفل
+            dm_failed = True
 
     shared_names = []
     for d in shared_docs:
@@ -410,7 +403,7 @@ async def tag_strip(guild: discord.Guild, member: discord.Member, held: list):
             except discord.HTTPException:
                 problems.append(f"فشل سحب الرول من {target.mention}")
 
-    if not problems:
+    if not problems and shares is not None:
         await shares.delete_many({"guild_id": guild.id, "role_id": {"$in": held_ids}})
     result = "تم سحب الرولات" if not problems else "تم السحب جزئياً : " + " | ".join(problems)
     if dm_failed:
@@ -419,7 +412,6 @@ async def tag_strip(guild: discord.Guild, member: discord.Member, held: list):
 
 
 async def tag_restore(guild: discord.Guild, member: discord.Member):
-    """يرجع للعضو رولاته (ورولات اللي شاركها معهم) بعد ما يرجع التاق"""
     key = f"{guild.id}:{member.id}"
     doc = await tag_state.find_one({"_id": key})
     if not doc:
@@ -449,18 +441,18 @@ async def tag_restore(guild: discord.Guild, member: discord.Member):
                 await target.add_roles(role, reason="إرجاع الرول المشترك بعد ما رجع تاق صاحبه")
             except discord.HTTPException:
                 continue
-        await shares.update_one(
-            {"guild_id": guild.id, "role_id": role.id, "user_id": target.id},
-            {"$set": {"owner_id": member.id}},
-            upsert=True,
-        )
+        if shares is not None:
+            await shares.update_one(
+                {"guild_id": guild.id, "role_id": role.id, "user_id": target.id},
+                {"$set": {"owner_id": member.id}},
+                upsert=True,
+            )
         shared_names.append(target.mention)
 
     await send_tag_log(guild, member, "إرجاع رولات بعد التاق", "تم إرجاع الرولات", roles=given, shared=shared_names)
 
 
 async def tag_reconcile(guild: discord.Guild, user_id: int):
-    """يفحص عضو واحد من ديسكورد مباشرة ويسحب أو يرجع حسب التاق"""
     mode = tag_mode()
     if mode == "off" or user_id in OWNER_IDS:
         return
@@ -472,7 +464,7 @@ async def tag_reconcile(guild: discord.Guild, user_id: int):
             return
         fresh = await fetch_fresh(guild, user_id)
         if fresh is None:
-            return  # فشل الجلب أو العضو طلع : ما نسوي شيء
+            return
 
         if member_has_tag(fresh):
             tag_logged.discard(user_id)
@@ -498,7 +490,6 @@ async def tag_reconcile(guild: discord.Guild, user_id: int):
 
 
 async def tag_gate(member: discord.Member):
-    """يرجع نص المنع إذا العضو ما حاط التاق، أو None إذا مسموح"""
     if tag_mode() != "on" or member.id in OWNER_IDS:
         return None
     if not await links.find_one({"guild_id": member.guild.id, "user_id": member.id}):
@@ -526,7 +517,7 @@ async def tag_sweep():
         ids |= set(await tag_state.distinct("user_id", {"guild_id": guild.id}))
         for uid in ids:
             await tag_reconcile(guild, uid)
-            await asyncio.sleep(0.4)  # عشان ما نضغط على ديسكورد
+            await asyncio.sleep(0.4)
 
 
 async def tag_sweep_loop():
@@ -542,7 +533,6 @@ async def tag_sweep_loop():
 
 
 async def fetch_twemoji(char: str):
-    """يجيب صورة الإيموجي العادي (للمعاينة)"""
     code = "-".join(f"{ord(c):x}" for c in char if ord(c) != 0xFE0F)
     url = f"https://cdn.jsdelivr.net/gh/jdecked/twemoji@latest/assets/72x72/{code}.png"
     try:
@@ -556,7 +546,6 @@ async def fetch_twemoji(char: str):
 
 
 async def make_preview(member: discord.Member, role: discord.Role):
-    """يولّد صورة المعاينة، ويرجع None لو تأخرت أو فشلت (اللوحة تشتغل بدونها)"""
     async def build():
         avatar = icon = None
         try:
@@ -580,7 +569,6 @@ async def make_preview(member: discord.Member, role: discord.Role):
 
 
 def send_kwargs(payload: dict) -> dict:
-    """يحوّل بيانات التعديل لبيانات إرسال (attachments -> files)"""
     kw = dict(payload)
     atts = kw.pop("attachments", None)
     if atts:
@@ -611,7 +599,6 @@ def panel_embed(role: discord.Role, total: int = 1, thumb: bool = True) -> disco
 #  اللوحة (كلها قوائم منسدلة)
 # ══════════════════════════════════════════════
 def build_container(embed: discord.Embed, selects: list, image: bool = False):
-    """يحوّل الإيمبد + القوائم إلى بطاقة Components V2"""
     ui = discord.ui
     head = []
     if embed.title:
@@ -645,8 +632,6 @@ def build_container(embed: discord.Embed, selects: list, image: bool = False):
 
 
 class Screen(BaseView):
-    """شاشة تعرض إيمبد (نمط embed) أو بطاقة (نمط v2) مع القوائم وصورة المعاينة"""
-
     def show(self, embed: discord.Embed, selects: list, image: bool = False):
         self.clear_items()
         self.embed = embed
@@ -662,13 +647,11 @@ class Screen(BaseView):
     def payload(self) -> dict:
         d = {"view": self} if V2 else {"embed": self.embed, "view": self}
         if not self.has_image:
-            d["attachments"] = []  # يشيل أي صورة قديمة من الرسالة
+            d["attachments"] = []
         return d
 
 
 class StaticScreen(Screen):
-    """شاشة بدون قوائم (رسائل الطلب والإغلاق)"""
-
     def __init__(self, embed: discord.Embed, image: bool = False):
         super().__init__(timeout=None)
         self.show(embed, [], image)
@@ -696,7 +679,7 @@ class NameModal(discord.ui.Modal, title="تغيير اسم الرول"):
         if on_cooldown(interaction.user.id):
             return await interaction.response.send_message("هدّي شوي وجرب مرة ثانية", ephemeral=True)
         before = self.role.name
-        await interaction.response.defer()  # رد فوري عشان ما تنتهي مهلة الـ 3 ثواني
+        await interaction.response.defer()
         new_role, err = await safe_edit(self.role, interaction.user, name=name)
         if err:
             return await interaction.followup.send(err, ephemeral=True)
@@ -736,7 +719,6 @@ async def apply_color(interaction, panel, role, value: int, value2: int | None =
     before = role_color_text(role)
     kwargs = {"colour": discord.Colour(value)}
     if can_gradient(interaction.guild):
-        # None = يشيل التدرج ويرجع لون واحد
         kwargs["secondary_colour"] = None if value2 is None else discord.Colour(value2)
     await interaction.response.defer()
     new_role, err = await safe_edit(role, interaction.user, **kwargs)
@@ -810,11 +792,12 @@ class WithdrawView(Screen):
         await interaction.response.defer()
         role = self.role
         target = interaction.guild.get_member(int(value))
-        owned = await links.find_one({"guild_id": interaction.guild.id, "role_id": role.id, "user_id": interaction.user.id})
+        owned = await links.find_one({"guild_id": interaction.guild.id, "role_id": role.id, "user_id": interaction.user.id}) if links is not None else None
         if not owned or int(value) == interaction.user.id:
             note = "ما تقدر تسحب هذا الرول"
         elif target is None or role not in target.roles:
-            await shares.delete_many({"guild_id": interaction.guild.id, "role_id": role.id, "user_id": int(value)})
+            if shares is not None:
+                await shares.delete_many({"guild_id": interaction.guild.id, "role_id": role.id, "user_id": int(value)})
             note = "هذا الشخص ما عنده الرول أصلاً"
         else:
             try:
@@ -824,7 +807,8 @@ class WithdrawView(Screen):
                                      "فشل السحب (صلاحيات أو ترتيب)")
                 note = "ما قدرت أسحب الرول، كلم الإدارة"
             else:
-                await shares.delete_many({"guild_id": interaction.guild.id, "role_id": role.id, "user_id": target.id})
+                if shares is not None:
+                    await shares.delete_many({"guild_id": interaction.guild.id, "role_id": role.id, "user_id": target.id})
                 left = len([m for m in holders_for(role, interaction.user.id) if m.id != target.id])
                 await send_share_log(interaction.guild, interaction.user, role, target,
                                      f"تم السحب (باقي مع الرول : {left})")
@@ -839,9 +823,9 @@ class PanelView(Screen):
         super().__init__(timeout=300)
         self.guild = guild
         self.owner_id = owner_id
-        self.message: discord.Message | None = None  # للرسائل العامة فقط (تنحذف بعد الانتهاء)
+        self.message: discord.Message | None = None
         self.selected_id = roles[0].id
-        self.image: bytes | None = None  # صورة المعاينة الحالية
+        self.image: bytes | None = None
         self.rebuild(roles)
 
     def rebuild(self, roles: list, note: str | None = None):
@@ -882,7 +866,6 @@ class PanelView(Screen):
         self.show(embed, selects, has_image)
 
     async def render(self, member: discord.Member, updated: discord.Role | None = None, note: str | None = None):
-        """يحدّث اللوحة ويرجع بيانات الإرسال (kwargs)"""
         roles, err = await get_user_roles(member)
         if updated:
             roles = [updated if r.id == updated.id else r for r in roles]
@@ -1004,7 +987,6 @@ class PanelView(Screen):
                 payload = await self.render(interaction.user)
                 return await interaction.edit_original_response(**payload)
 
-            # نقرأ أول منشن مكتوب في النص (مو من قائمة ديسكورد اللي ترتيبها مو مضمون)
             target = None
             found = re.findall(r"<@!?(\d+)>", msg.content)
             if found:
@@ -1039,8 +1021,9 @@ class PanelView(Screen):
                                              "فشل : ما قدرت أعطي الرول (صلاحيات أو ترتيب)")
                         note = "ما قدرت أعطي الرول، كلم الإدارة"
                     else:
-                        await shares.insert_one({"guild_id": interaction.guild.id, "role_id": role.id,
-                                                 "owner_id": interaction.user.id, "user_id": target.id})
+                        if shares is not None:
+                            await shares.insert_one({"guild_id": interaction.guild.id, "role_id": role.id,
+                                                     "owner_id": interaction.user.id, "user_id": target.id})
                         await send_share_log(interaction.guild, interaction.user, role, target,
                                              f"تم الإعطاء ({len(current) + 1}/{MAX_SHARES})")
                         note = f"✅ تم إعطاء {target.mention} الرول {role.mention} ({len(current) + 1}/{MAX_SHARES})"
@@ -1084,7 +1067,6 @@ class PanelView(Screen):
 
 
 async def extract_icon(msg: discord.Message):
-    """يرجع (bytes أو str، خطأ)"""
     if msg.attachments:
         att = msg.attachments[0]
         if att.content_type not in ("image/png", "image/jpeg"):
@@ -1150,8 +1132,6 @@ async def temp_reply(message: discord.Message, text: str, delay: float = 8):
 
 # ══════════════════════════════════════════════
 #  إنشاء الرول الخاص من التكت : خاص @عضو الاسم
-#  أدمن التكت يكتب الأمر والبوت ينشئ الرول (بدون صلاحيات) ويحطه في المنطقة
-#  ويعطيه للعضو ويربطه فيه
 # ══════════════════════════════════════════════
 def is_ticket_admin(member: discord.Member) -> bool:
     if is_staff(member):
@@ -1160,10 +1140,9 @@ def is_ticket_admin(member: discord.Member) -> bool:
 
 
 def is_ticket_channel(channel) -> bool:
-    """هل الروم تكت (حسب الكاتيجوري أو بداية اسم الروم)"""
     category_id = getattr(channel, "category_id", None)
     if category_id is None and getattr(channel, "parent", None) is not None:
-        category_id = getattr(channel.parent, "category_id", None)  # لو التكت ثريد
+        category_id = getattr(channel.parent, "category_id", None)
     if TICKET_CATEGORY_IDS and category_id in TICKET_CATEGORY_IDS:
         return True
     name = (getattr(channel, "name", "") or "").lower()
@@ -1186,17 +1165,11 @@ async def send_create_log(guild, admin, member, role, channel, name):
 
 
 async def move_into_zone(guild: discord.Guild, role_id: int) -> discord.Role:
-    """ينقل الرول لمنطقة الرولات الخاصة ويتأكد من ديسكورد مباشرة (مو من الذاكرة)
-
-    الرول الجديد ينولد تحت كل الرولات، فلما نرفعه فوق الفاصل الأسفل ينزل الفاصل درجة
-    ولذلك الموقع المطلوب يختلف حسب مكان الرول، ونعيد الفحص بعد كل نقلة
-    """
     for _ in range(3):
         fresh = {r.id: r for r in await guild.fetch_roles()}
         new, low, high = fresh[role_id], fresh[ZONE_BOTTOM_ROLE_ID], fresh[ZONE_TOP_ROLE_ID]
         if low.position < new.position < high.position:
             return new
-        # تحت الفاصل الأسفل : نرفعه (الفاصل ينزل واحد) | فوق الفاصل الأعلى : ننزله
         target = low.position if new.position < low.position else high.position
         await guild.edit_role_positions(
             positions={new: target}, reason="نقل الرول الخاص لمنطقة الرولات الخاصة")
@@ -1214,7 +1187,6 @@ async def handle_create_role(message: discord.Message, content: str):
     async def say(text: str, **kw):
         return await message.reply(text, mention_author=False, allowed_mentions=no_ping, **kw)
 
-    # المنشن نقرأه من نص الرسالة بالترتيب (قائمة ديسكورد ترتيبها مو مضمون ويدخل فيها صاحب الرسالة اللي ترد عليها)
     ids = list(dict.fromkeys(int(x) for x in re.findall(r"<@!?(\d+)>", content)))
     in_ticket = is_ticket_channel(message.channel)
 
@@ -1249,7 +1221,7 @@ async def handle_create_role(message: discord.Message, content: str):
         return await say("ما تقدر تسوي رول لبوت")
     if member.id == author.id and not is_staff(author):
         return await say("ما يمديك تعطي نفسك رول")
-    if on_cooldown(-author.id, 3.0):  # كولداون خاص بالأمر (مو مشترك مع اللوحة)
+    if on_cooldown(-author.id, 3.0):
         return await say("هدّي شوي وجرب مرة ثانية")
 
     top, bottom = guild.get_role(ZONE_TOP_ROLE_ID), guild.get_role(ZONE_BOTTOM_ROLE_ID)
@@ -1268,7 +1240,6 @@ async def handle_create_role(message: discord.Message, content: str):
 
     role = None
     try:
-        # إنشاء الرول بدون أي صلاحيات ثم نقله لمنطقة الرولات الخاصة وإعطاؤه للعضو وربطه
         role = await guild.create_role(
             name=name, permissions=discord.Permissions.none(), colour=discord.Colour.default(),
             hoist=False, mentionable=False,
@@ -1276,18 +1247,20 @@ async def handle_create_role(message: discord.Message, content: str):
         )
         role = await move_into_zone(guild, role.id)
         await member.add_roles(role, reason=f"رول خاص من {author} ({author.id})")
-        await links.update_one(
-            {"guild_id": guild.id, "role_id": role.id},
-            {"$set": {"user_id": member.id}},
-            upsert=True,
-        )
+        if links is not None:
+            await links.update_one(
+                {"guild_id": guild.id, "role_id": role.id},
+                {"$set": {"user_id": member.id}},
+                upsert=True,
+            )
     except (discord.HTTPException, ValueError) as e:
         if role is not None:
             try:
                 await role.delete(reason="تراجع : فشل إعداد الرول الخاص")
             except discord.HTTPException:
                 pass
-            await links.delete_many({"guild_id": guild.id, "role_id": role.id})
+            if links is not None:
+                await links.delete_many({"guild_id": guild.id, "role_id": role.id})
         if isinstance(e, ValueError):
             detail = str(e)
         elif isinstance(e, discord.HTTPException):
@@ -1318,7 +1291,7 @@ async def on_message(message: discord.Message):
         panel = PanelView(message.guild, message.author.id, roles)
         kw = send_kwargs(await panel.render(message.author))
         if V2:
-            kw["allowed_mentions"] = discord.AllowedMentions.none()  # منع منشن الرول عند الإرسال
+            kw["allowed_mentions"] = discord.AllowedMentions.none()
         else:
             kw["content"] = message.author.mention
             kw["allowed_mentions"] = discord.AllowedMentions(users=[message.author])
@@ -1334,7 +1307,7 @@ async def on_message(message: discord.Message):
         try:
             await handle_create_role(message, content)
         except Exception:
-            traceback.print_exc()  # يظهر السبب في لوق Render
+            traceback.print_exc()
             try:
                 await message.reply("صار خطأ غير متوقع، حاول مرة ثانية", mention_author=False)
             except discord.HTTPException:
@@ -1346,6 +1319,8 @@ async def on_message(message: discord.Message):
         return
 
     if content.startswith("ربط") and not content.startswith("ربط تلقائي"):
+        if links is None:
+            return await message.reply("قاعدة البيانات غير متصلة حالياً", mention_author=False)
         if not message.mentions or not message.role_mentions:
             return await message.reply("الاستخدام : `ربط @عضو @رول` (تقدر تربط أكثر من رول لنفس العضو)", mention_author=False)
         member, role = message.mentions[0], message.role_mentions[0]
@@ -1370,6 +1345,8 @@ async def on_message(message: discord.Message):
             mention_author=False)
 
     if content.startswith("فك الربط"):
+        if links is None:
+            return await message.reply("قاعدة البيانات غير متصلة حالياً", mention_author=False)
         if not message.mentions:
             return await message.reply(
                 "الاستخدام : `فك الربط @عضو` (يفك كل رولاته) أو `فك الربط @عضو @رول` (رول واحد)",
@@ -1383,6 +1360,8 @@ async def on_message(message: discord.Message):
         return await message.reply(txt, mention_author=False)
 
     if content == "قائمة الرولات":
+        if links is None:
+            return await message.reply("قاعدة البيانات غير متصلة حالياً", mention_author=False)
         lines = []
         async for d in links.find({"guild_id": message.guild.id}):
             lines.append(f"<@{d['user_id']}> ← <@&{d['role_id']}>")
@@ -1402,6 +1381,8 @@ async def on_message(message: discord.Message):
         return
 
     if content == "مسح تلقائي":
+        if links is None:
+            return await message.reply("قاعدة البيانات غير متصلة حالياً", mention_author=False)
         top = message.guild.get_role(ZONE_TOP_ROLE_ID)
         bottom = message.guild.get_role(ZONE_BOTTOM_ROLE_ID)
         if not top or not bottom:
@@ -1435,7 +1416,7 @@ async def on_message(message: discord.Message):
 
 
 # ══════════════════════════════════════════════
-#  التشغيل + سيرفر Keep-Alive (Render / UptimeRobot)
+#  التشغيل + سيرفر Keep-Alive
 # ══════════════════════════════════════════════
 async def start_web():
     async def ok(_):
@@ -1450,7 +1431,7 @@ async def start_web():
 @bot.event
 async def setup_hook():
     await bot.tree.sync()
-    bot.tag_task = asyncio.create_task(tag_sweep_loop())  # فحص تاق السيرفر الدوري
+    bot.tag_task = asyncio.create_task(tag_sweep_loop())
     print(f"وضع التاق : {tag_mode()}")
 
 
@@ -1461,7 +1442,9 @@ async def on_ready():
 
 async def main():
     discord.utils.setup_logging()
-    await start_web()  # يفتح البورت قبل تسجيل الدخول عشان Render ما يعتبر الخدمة فاشلة
+    if not TOKEN:
+        raise RuntimeError("TOKEN فارغ! ضع توكن البوت في main.py داخل Wispbyte قبل التشغيل.")
+    await start_web()
     delay = 900
     while True:
         try:
@@ -1470,7 +1453,6 @@ async def main():
         except discord.HTTPException as e:
             if e.status != 429:
                 raise
-            # ديسكورد حاظر عنوان الاستضافة مؤقتاً : ننتظر بدل ما نعيد المحاولة ونطوّل الحظر
             print(f"ديسكورد حاظر الاتصال مؤقتاً (429) نعيد المحاولة بعد {delay // 60} دقيقة")
             await asyncio.sleep(delay)
             delay = min(delay * 2, 3600)
