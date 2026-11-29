@@ -21,6 +21,8 @@ load_dotenv()
 #  الإعدادات (من Environment Variables)
 # ══════════════════════════════════════════════
 TOKEN = os.getenv("TOKEN")
+if not TOKEN:
+    TOKEN = "ضع_التوكن_هنا"
 MONGO_URI = os.getenv("MONGO_URI")
 
 
