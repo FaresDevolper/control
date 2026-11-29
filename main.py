@@ -10,9 +10,12 @@ import discord
 from aiohttp import web
 from discord import app_commands
 from discord.ext import commands
+from dotenv import load_dotenv
 from motor.motor_asyncio import AsyncIOMotorClient
 
 from preview import render_preview
+
+load_dotenv()
 
 # ══════════════════════════════════════════════
 #  الإعدادات (من Environment Variables)
